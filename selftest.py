@@ -202,6 +202,22 @@ class KitTest(unittest.TestCase):
         for part in ("PyQt5", "innerlib: 1, папка пакетов", "Базовая операция", "ABC-3"):
             self.assertIn(part, text)
 
+    def test_parallel_writes(self):
+        code = ("import sys,threading;sys.path.insert(0,sys.argv[1]);import kit;bad=[];"
+                "p=kit.SCRATCH/'race.txt'\n"
+                "def w(i):\n"
+                "    try:\n"
+                "        for n in range(15):\n"
+                "            kit.write(p, str(i)*2000)\n"
+                "            try: open(str(p)).read()\n"
+                "            except PermissionError: pass\n"      # важна запись, а не отказ самого читателя
+                "    except Exception as e: bad.append(repr(e))\n"
+                "t=[threading.Thread(target=w,args=(i,)) for i in range(4)]\n"
+                "[x.start() for x in t];[x.join() for x in t];n=len(p.read_text());bad+=[n] if n!=2000 else [];print(bad);sys.exit(bool(bad))")
+        kit = Path(self.conf["mcp"]["servers"]["devkit"]["command"][1]).parent
+        r = subprocess.run([sys.executable, "-c", code, str(kit)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(r.returncode, 0, r.stdout.decode("utf-8", "replace"))
+
     def test_style_and_branch(self):
         text = self.good("git_style")
         self.assertIn("тикет в начале (ABC-123): 100%", text)
@@ -221,6 +237,18 @@ class KitTest(unittest.TestCase):
         text = self.good("check", path="window.py")
         for part in ("super().__init__", "блокирует интерфейс", "lambda в цикле", "вызывает метод сразу"):
             self.assertIn(part, text)
+
+    def test_quick_check_reports_only_new_problems(self):
+        self.assertEqual(self.good("check", path="window.py", quick=True), "")      # старые ошибки не навязываем
+        put(self.app / "window.py", WINDOW + "        time.sleep(1)\n")
+        try:
+            text = self.good("check", path="window.py", quick=True)
+            self.assertEqual(len(text.splitlines()), 1, text)
+            self.assertIn("блокирует интерфейс", text)
+            put(self.app / "window.py", "def broken(:\n")
+            self.assertIn("ОШИБКА window.py:1", self.good("check", path="window.py", quick=True))
+        finally:
+            put(self.app / "window.py", WINDOW)
 
     def test_strength_separates_weak_and_strong(self):
         before = (self.app / "calc.py").read_bytes()

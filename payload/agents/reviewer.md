@@ -7,6 +7,7 @@ permissions:
   - { action: "*", resource: "*", effect: allow }
   - { action: webfetch, resource: "*", effect: deny }
   - { action: websearch, resource: "*", effect: deny }
+  - { action: question, resource: "*", effect: deny }
   - { action: external_directory, resource: "*", effect: deny }
   - { action: read, resource: "*.env", effect: deny }
   - { action: read, resource: "*.env.*", effect: deny }

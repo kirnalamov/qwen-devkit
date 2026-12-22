@@ -7,6 +7,7 @@ permissions:
   - { action: "*", resource: "*", effect: allow }
   - { action: webfetch, resource: "*", effect: deny }
   - { action: websearch, resource: "*", effect: deny }
+  - { action: question, resource: "*", effect: deny }
   - { action: external_directory, resource: "*", effect: deny }
   - { action: external_directory, resource: "{{CACHE}}/tmp/*", effect: allow }
   - { action: read, resource: "*.env", effect: deny }
@@ -39,7 +40,7 @@ permissions:
 3. Добавь крайние случаи, которые здесь возможны: пусто, None, один элемент, граница диапазона, кириллица и пробел в пути, исключение внутри, отмена, повторный вызов.
 4. Qt: QApplication один на процесс (`QApplication.instance() or QApplication([])`). Не вызывай `exec()` и не открывай модальные окна, подменяй их. Сигнал жди с таймаутом, а не через `sleep`.
 5. Для исправления ошибки нужен тест, который падает на старом коде.
-6. Запусти `run_tests`: сначала свой файл, потом все.
+6. Если после правки пришла «Автопроверка devkit», исправь ошибки в тестах. Запусти `run_tests`: сначала свой файл, потом все.
 7. Запусти `test_strength` для каждого изменённого файла с логикой. СЛАБО или СРЕДНЕ: допиши тесты на показанные строки и повтори, не больше двух раз.
 
 Пробные скрипты и данные создавай в `{{CACHE}}/tmp`, в проект добавляй только сами тесты. Файлы, которые создаёт тест, пусть пишет во временную папку (`tmp_path`, `tempfile`).

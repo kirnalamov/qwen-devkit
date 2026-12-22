@@ -164,7 +164,7 @@ def main():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(str(item), str(dest))
         shutil.rmtree(str(old_kit))
-    names = {"agents/" + f.name for f in agents} | {"commands/" + f.name for f in commands} | {"skills/mcp-tool/SKILL.md"}
+    names = {"agents/" + f.name for f in agents} | {"commands/" + f.name for f in commands} | {"skills/mcp-tool/SKILL.md", "plugins/devkit-check.js"}
     if made_config:
         names.add("opencode.json")
     if not linked:
@@ -210,6 +210,7 @@ def main():
     for f in commands:
         save(root / "commands" / f.name, f.read_text(encoding="utf-8"))
     save(root / "skills" / "mcp-tool" / "SKILL.md", place((SRC / "skills" / "mcp-tool" / "SKILL.md").read_text(encoding="utf-8")))
+    save(root / "plugins" / "devkit-check.js", place((SRC / "plugins" / "devkit-check.js").read_text(encoding="utf-8")))
     for f in ("kit.py", "mcp_server.py"):
         save(kit / f, (SRC / "devkit" / f).read_text(encoding="utf-8"))
     save(kit / "config.json", json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")

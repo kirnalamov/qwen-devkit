@@ -19,6 +19,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tokenize
 import zipfile
@@ -107,10 +108,18 @@ def config():
 def write(path, text):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp%d" % os.getpid())
+    tmp = path.with_name("%s.tmp%d-%d" % (path.name, os.getpid(), threading.get_ident()))
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    os.replace(tmp, path)
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:         # Windows: файл в эту секунду читает OpenCode или антивирус
+            if attempt == 19:
+                tmp.unlink()
+                raise
+            time.sleep(0.1)
 
 
 def backup(path):
@@ -659,10 +668,25 @@ def qt_lint(tree, text):
     return sorted(set(out))
 
 
+def quick_check(name):
+    text = read(PROJECT / name)
+    try:
+        found = qt_lint(ast.parse(text), text)
+    except (SyntaxError, ValueError) as e:
+        return "ОШИБКА %s:%s %s" % (name, getattr(e, "lineno", "?"), e)
+    if git("ls-files", "--", name):         # старые проблемы файла не приписываем текущей правке
+        lines = changed_lines(name)
+        found = [f for f in found if f[0] in lines]
+    return "\n".join("%s:%d %s" % (name, no, msg) for no, msg in found)
+
+
 @tool("Статическая проверка: синтаксис, типичные ошибки Qt, плюс ruff/flake8/mypy, если они есть в venv.",
-      path="файл от корня проекта; пусто = все изменённые файлы")
-def check(path: str = ""):
+      path="файл от корня проекта; пусто = все изменённые файлы",
+      quick="true: только встроенные проверки изменённых строк, без ошибок ответ пустой (для автопроверки)")
+def check(path: str = "", quick: bool = False):
     files = [rel(inside(path))] if path else [f for f in changed_files() if f.endswith((".py", ".pyw"))]
+    if quick:
+        return "\n".join(quick_check(name) for name in files).strip()
     if not files:
         return "Изменённых .py файлов нет (или это не git-репозиторий: передай path)."
     out = ["Файлы: " + ", ".join(files)]
@@ -1061,7 +1085,15 @@ def imports_summary(files):
     return [(m, c, locate(m, roots)[0] or "НЕ НАЙДЕН") for m, c in found.most_common(15)]
 
 
+_BRIEF_LOCK = threading.Lock()
+
+
 def make_brief():
+    with _BRIEF_LOCK:       # фоновое обновление при запуске и вызов инструмента могут совпасть
+        return _make_brief()
+
+
+def _make_brief():
     cfg, files = config(), py_files()
     texts = [(p, parsed(p)[0]) for p in files]
     qt = Counter(q for _, t in texts for q in set(re.findall(r"\b(PyQt[456]|PySide[26]|qtpy)\b", t)))
