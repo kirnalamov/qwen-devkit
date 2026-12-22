@@ -1,0 +1,1239 @@
+"""devkit: офлайн-инструменты агента. Только стандартная библиотека, Python 3.8+.
+
+Используется двумя способами:
+  * через MCP-сервер (mcp_server.py), основной путь;
+  * из консоли: python kit.py <инструмент> ключ=значение ...
+"""
+import ast
+import datetime
+import difflib
+import importlib.util
+import inspect
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import tokenize
+import zipfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent          # C:/tmp_proj_cache/<проект>/devkit
+PROJECT = Path(json.loads((HERE / "config.json").read_text(encoding="utf-8"))["project"]).resolve()
+AGENTS = PROJECT / ".opencode" / "agents"
+SCRATCH = HERE.parent / "tmp"                   # всё временное здесь, а не в проекте
+GRAPH = HERE.parent / "graphify-out"
+MEMORY = HERE / "memory"
+HISTORY = HERE / "history"
+CUSTOM = HERE / "tools"
+CONFIG = HERE / "config.json"
+SKIP_DIRS = {".git", ".hg", ".svn", ".opencode", ".claude", ".idea", ".vscode", ".venv", "venv", "env",
+             "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+             "graphify-out", "dist", "build", "site-packages"}
+CYR = re.compile("[а-яё]", re.I)
+WIN = os.name == "nt"
+
+# ---------------------------------------------------------------- реестр
+
+TOOLS = {}
+CORE = set()
+PLUGIN_ERRORS = {}
+_TYPES = {str: "string", int: "integer", bool: "boolean"}
+
+
+class KitError(Exception):
+    """Понятная агенту ошибка: что не так и что делать."""
+
+
+def tool(description, **params):
+    """Регистрирует функцию как инструмент. params: описание каждого аргумента."""
+    def wrap(func):
+        name = func.__name__
+        if name in CORE:
+            raise KitError("имя %r занято встроенным инструментом, выберите другое" % name)
+        props, required = {}, []
+        for key, par in inspect.signature(func).parameters.items():
+            props[key] = {"type": _TYPES.get(par.annotation, "string"), "description": params.get(key, "")}
+            if par.default is inspect.Parameter.empty:
+                required.append(key)
+        TOOLS[name] = {"func": func, "description": description,
+                       "schema": {"type": "object", "properties": props, "required": required}}
+        return func
+    return wrap
+
+
+def call(name, args=None):
+    if name not in TOOLS:
+        raise KitError("нет инструмента %r. Есть: %s" % (name, ", ".join(sorted(TOOLS))))
+    spec, args = TOOLS[name], dict(args or {})
+    props = spec["schema"]["properties"]
+    unknown = set(args) - set(props)
+    if unknown:
+        raise KitError("лишние аргументы: %s. Допустимы: %s" % (", ".join(sorted(unknown)), ", ".join(props) or "нет"))
+    missing = [k for k in spec["schema"]["required"] if k not in args]
+    if missing:
+        raise KitError("не хватает аргументов: " + ", ".join(missing))
+    for key, value in args.items():     # модели часто присылают "5" и "true" строками
+        kind = props[key]["type"]
+        if kind == "integer" and not isinstance(value, int):
+            try:
+                args[key] = int(value)
+            except (TypeError, ValueError):
+                raise KitError("%s должно быть целым числом" % key)
+        elif kind == "boolean" and isinstance(value, str):
+            args[key] = value.strip().lower() in ("1", "true", "yes", "да")
+        elif kind == "string" and not isinstance(value, str):
+            args[key] = "" if value is None else json.dumps(value, ensure_ascii=False)
+    return str(spec["func"](**args))
+
+
+# ---------------------------------------------------------------- утилиты
+
+def config():
+    base = {"python": "", "venv": "", "packages": [], "templates": "", "packages_on_path": False}
+    if CONFIG.exists():
+        base.update(json.loads(CONFIG.read_text(encoding="utf-8")))
+    return base
+
+
+def write(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp%d" % os.getpid())
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def backup(path):
+    path = Path(path)
+    if path.exists():
+        HISTORY.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        shutil.copy2(path, HISTORY / ("%s.%s" % (stamp, path.name)))
+
+
+def read(path):
+    """Читает исходник с учётом кодировки (в старых проектах бывает cp1251)."""
+    try:
+        with tokenize.open(str(path)) as f:
+            return f.read()
+    except (SyntaxError, UnicodeDecodeError):
+        data = Path(path).read_bytes()
+        try:
+            return data.decode("cp1251")
+        except UnicodeDecodeError:
+            return data.decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def clip(text, limit=6000):
+    if len(text) <= limit:
+        return text
+    head = limit // 3
+    return text[:head] + "\n... [вырезано %d символов] ...\n" % (len(text) - limit) + text[-(limit - head):]
+
+
+def run(cmd, timeout=60, cwd=None, env=None):
+    """Запуск без оболочки. Возвращает (код, вывод); код None означает таймаут."""
+    full = dict(os.environ, PYTHONIOENCODING="utf-8")
+    full.update(env or {})
+    extra = {} if WIN else {"start_new_session": True}
+    try:
+        # stdin закрыт обязательно: иначе дочерний процесс съест поток MCP
+        p = subprocess.Popen([str(c) for c in cmd], cwd=str(cwd or PROJECT), env=full, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **extra)
+    except OSError as e:
+        return 127, "не удалось запустить %s: %s" % (cmd[0], e)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out.decode("utf-8", "replace").replace("\r\n", "\n")
+    except subprocess.TimeoutExpired:
+        if WIN:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+        try:
+            out, _ = p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            out = b""
+        return None, out.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def git(*args):
+    code, out = run(["git", "-c", "core.quotepath=off", "-c", "i18n.logOutputEncoding=utf-8"] + list(args), 30)
+    return out.strip("\n") if code == 0 else ""
+
+
+def venv_python(cfg=None):
+    cfg = cfg or config()
+    for base in (cfg["venv"], PROJECT / ".venv", PROJECT / "venv"):
+        if base:
+            for rel in ("Scripts/python.exe", "bin/python"):
+                if (Path(base) / rel).exists():
+                    return str(Path(base) / rel)
+    return cfg["python"] or sys.executable
+
+
+def test_env(root=None):
+    cfg = config()
+    root = Path(root or PROJECT)
+    paths = [str(root)] + ([str(root / "src")] if (root / "src").is_dir() else [])
+    if cfg["packages_on_path"]:
+        paths += cfg["packages"]
+    if os.environ.get("PYTHONPATH"):
+        paths.append(os.environ["PYTHONPATH"])
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    return {"PYTHONPATH": os.pathsep.join(paths), "QT_QPA_PLATFORM": "offscreen", "PYTHONDONTWRITEBYTECODE": "1",
+            "TEMP": str(SCRATCH), "TMP": str(SCRATCH), "TMPDIR": str(SCRATCH)}
+
+
+def py_files(limit=5000):
+    out = []
+    for base, dirs, files in os.walk(str(PROJECT)):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(base) / d / "pyvenv.cfg").exists())
+        for name in sorted(files):
+            if name.endswith((".py", ".pyw")):
+                out.append(Path(base) / name)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+_CACHE = {}
+
+
+def parsed(path):
+    """(текст, дерево) с кешем по времени изменения; дерево None при синтаксической ошибке."""
+    try:
+        st = os.stat(str(path))
+    except OSError:
+        return "", None
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _CACHE.get(str(path))
+    if hit and hit[0] == key:
+        return hit[1], hit[2]
+    text = read(path)
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        tree = None
+    _CACHE[str(path)] = (key, text, tree)
+    return text, tree
+
+
+def rel(path):
+    try:
+        return Path(path).resolve().relative_to(PROJECT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def inside(path):
+    full = (PROJECT / path).resolve()
+    if PROJECT not in full.parents:
+        raise KitError("путь вне проекта: %s" % path)
+    if not full.is_file():
+        raise KitError("нет файла %s" % path)
+    return full
+
+
+def dotted(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def signature(node, text):
+    lines = text.splitlines()
+    last = max(node.lineno, node.body[0].lineno - 1)
+    sig = " ".join(l.strip() for l in lines[node.lineno - 1:last] if not l.strip().startswith("#"))
+    return clip(sig, 220)
+
+
+def first_doc(node):
+    doc = ast.get_docstring(node) or ""
+    return doc.strip().splitlines()[0][:120] if doc.strip() else ""
+
+
+def describe(tree, text, private=False):
+    out = []
+    for node in tree.body:
+        if isinstance(node, FUNCS + (ast.ClassDef,)):
+            if node.name.startswith("_") and not private:
+                continue
+            doc = first_doc(node)
+            out.append("%d: %s%s" % (node.lineno, signature(node, text), "  # " + doc if doc else ""))
+            if isinstance(node, ast.ClassDef):
+                for sub in node.body:
+                    if isinstance(sub, FUNCS) and (private or not sub.name.startswith("_") or sub.name == "__init__"):
+                        doc = first_doc(sub)
+                        out.append("  %d: %s%s" % (sub.lineno, signature(sub, text), "  # " + doc if doc else ""))
+                    elif isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call) \
+                            and dotted(sub.value.func).split(".")[-1] in ("pyqtSignal", "Signal"):
+                        out.append("  %d: сигнал %s" % (sub.lineno, text.splitlines()[sub.lineno - 1].strip()))
+    return out
+
+
+# ---------------------------------------------------------------- git: стиль
+
+COMMIT_KINDS = [
+    ("conventional (feat: / fix(scope):)", re.compile(r"^[a-z]+(\([^)]+\))?!?: ")),
+    ("тикет в начале (ABC-123)", re.compile(r"^\[?[A-Z][A-Z0-9]+-\d+\]?")),
+    ("тег в скобках ([UI] ...)", re.compile(r"^\[(?![A-Z][A-Z0-9]*-\d)[^\]]+\]")),
+    ("номер #123", re.compile(r"#\d+")),
+]
+
+
+def commit_style():
+    raw = git("log", "--no-merges", "-n", "300", "--format=%s%x1f%b%x1e")
+    items = [r.strip("\n").split("\x1f") for r in raw.split("\x1e") if r.strip()]
+    subjects = [i[0].strip() for i in items if i[0].strip()]
+    if not subjects:
+        return ["Коммитов нет (или это не git-репозиторий): формат спросить у пользователя."], []
+    n = len(subjects)
+    out = ["Проанализировано коммитов: %d" % n]
+    for title, rx in COMMIT_KINDS:
+        hits = sum(1 for s in subjects if rx.search(s))
+        if hits * 10 >= n:
+            out.append("- %s: %d%%" % (title, 100 * hits // n))
+    out.append("- язык: русский %d%%" % (100 * sum(1 for s in subjects if CYR.search(s)) // n))
+    plain = [re.sub(r"^(\[?[A-Z][A-Z0-9]+-\d+\]?|\[[^\]]+\]|[a-z]+(\([^)]+\))?!?:)[\s:.-]*", "", s) for s in subjects]
+    plain = [p for p in plain if p]
+    if plain:
+        out.append("- описание с заглавной буквы: %d%%" % (100 * sum(1 for p in plain if p[0].isupper()) // len(plain)))
+    out.append("- точка в конце: %d%%" % (100 * sum(1 for s in subjects if s.endswith(".")) // n))
+    out.append("- длина заголовка, медиана: %d" % statistics.median(len(s) for s in subjects))
+    out.append("- с телом сообщения: %d%%" % (100 * sum(1 for i in items if len(i) > 1 and i[1].strip()) // n))
+    return out, subjects[:10]
+
+
+def branches():
+    raw = git("for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes")
+    names = []
+    for ref in raw.splitlines():
+        name = ref[11:] if ref.startswith("refs/heads/") else "/".join(ref.split("/")[3:])
+        if name and name != "HEAD" and name not in names:
+            names.append(name)
+    return names
+
+
+def comment_style():
+    docs, comments, funcs, typed = [], [], 0, 0
+    files = [f for f in py_files() if not re.match(r"(ui_|.*_ui\.py|.*_rc\.py)", f.name)]
+    step = max(1, len(files) // 150)
+    for path in files[::step]:
+        text, tree = parsed(path)
+        if tree is None:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, FUNCS):
+                funcs += 1
+                typed += bool(node.returns or any(a.annotation for a in node.args.args))
+                doc = ast.get_docstring(node)
+                if doc:
+                    docs.append((doc, rel(path), node.lineno))
+        for no, line in enumerate(text.splitlines(), 1):
+            m = re.match(r"\s*#\s?(\w.{5,})", line)
+            if m and not re.match(r"(type:|noqa|pylint|-\*-)", m.group(1)):
+                comments.append((m.group(1).strip(), rel(path), no))
+    out = []
+    if funcs:
+        out.append("- функций с docstring: %d%%, с аннотациями типов: %d%%" % (100 * len(docs) // funcs, 100 * typed // funcs))
+    if docs:
+        kinds = Counter()
+        for doc, _, _ in docs:
+            kinds["Sphinx (:param x:)" if ":param" in doc or ":return" in doc else
+                  "Google (Args:)" if re.search(r"^\s*(Args|Returns|Аргументы):", doc, re.M) else
+                  "NumPy" if re.search(r"^\s*-{4,}", doc, re.M) else "простой текст"] += 1
+        out.append("- формат docstring: " + ", ".join("%s %d%%" % (k, 100 * v // len(docs)) for k, v in kinds.most_common(3)))
+        out.append("- docstring на русском: %d%%" % (100 * sum(1 for d in docs if CYR.search(d[0])) // len(docs)))
+    if comments:
+        out.append("- комментарии на русском: %d%%" % (100 * sum(1 for c in comments if CYR.search(c[0])) // len(comments)))
+        out.append("- примеры комментариев:")
+        out += ["    # %s  (%s:%d)" % (clip(c, 100), p, n) for c, p, n in comments[::max(1, len(comments) // 6)][:6]]
+    return out or ["- комментариев и docstring почти нет: не добавлять лишних"]
+
+
+@tool("Как в этом проекте пишут коммиты, ветки, комментарии и docstring. Вызвать ДО написания комментариев и сообщения коммита.")
+def git_style():
+    stats, examples = commit_style()
+    out = ["## Коммиты"] + stats + (["Примеры последних:"] + ["    " + e for e in examples] if examples else [])
+    names = branches()
+    out += ["", "## Ветки", "Текущая: " + (git("branch", "--show-current") or "неизвестно")]
+    out += ["    " + n for n in names[:15]]
+    return "\n".join(out + ["", "## Комментарии в коде"] + comment_style())
+
+
+KINDS = {"feature": ["feature", "feat", "features"], "fix": ["bugfix", "fix", "hotfix", "bug"],
+         "refactor": ["refactor", "refactoring", "cleanup"], "perf": ["perf", "optimize", "optimization"],
+         "test": ["test", "tests"], "docs": ["docs", "doc"]}
+TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                    "a b v g d e e zh z i y k l m n o p r s t u f h ts ch sh sch _ y _ e yu ya".split()))
+
+
+@tool("Предлагает имена ветки в стиле репозитория. Ветку не создаёт.",
+      kind="feature, fix, refactor, perf, test или docs", summary="суть в 2-5 словах, лучше по-английски",
+      ticket="номер задачи, если есть, например ABC-123")
+def suggest_branch(kind: str, summary: str, ticket: str = ""):
+    if kind not in KINDS:
+        raise KitError("kind должен быть одним из: " + ", ".join(KINDS))
+    names = branches()
+    prefixes = Counter(n.split("/")[0] for n in names if "/" in n)
+    known = [p for p in KINDS[kind] if p in prefixes]
+    prefix = max(known, key=lambda p: prefixes[p]) if known else KINDS[kind][0]
+    tails = " ".join(n.split("/")[-1] for n in names)
+    sep = "_" if tails.count("_") > tails.count("-") else "-"
+    slug = "".join(TRANSLIT.get(c, c).replace("_", "") if c in TRANSLIT else c for c in summary.lower())
+    slug = sep.join(re.findall(r"[a-z0-9]+", slug)[:6])
+    ticket = re.sub(r"[^\w#-]", "", ticket)
+    if not slug and not ticket:
+        raise KitError("пустое описание")
+    body = sep.join(x for x in (ticket, slug) if x)
+    uses_prefix = sum(prefixes.values()) * 2 >= len([n for n in names if n not in ("main", "master", "develop", "dev")])
+    options = [prefix + "/" + body, body]
+    if not uses_prefix:
+        options.reverse()
+    options = [o for o in options if o not in names]
+    if not options:
+        raise KitError("такие ветки уже есть, уточните summary")
+    note = "префикс %r встречается в репозитории" % prefix if known else "такого префикса в репозитории нет, взят общепринятый"
+    return "Варианты (первый лучше подходит):\n" + "\n".join("- " + o for o in options) + "\n(%s)" % note
+
+
+# ---------------------------------------------------------------- библиотеки
+
+def lib_roots():
+    """[(метка, каталог)], где искать модули."""
+    cfg, roots = config(), [("проект", PROJECT)]
+    if (PROJECT / "src").is_dir():
+        roots.append(("проект", PROJECT / "src"))
+    prefix = Path(venv_python(cfg)).parent.parent
+    sites = list(prefix.glob("lib/python*/site-packages")) + [prefix / "Lib" / "site-packages",
+                                                             prefix.parent / "Lib" / "site-packages"]
+    if WIN:     # python.exe вне venv лежит в корне установки
+        sites.append(Path(venv_python(cfg)).parent / "Lib" / "site-packages")
+    seen = set()
+    for site in sites:
+        if site.is_dir() and str(site.resolve()).lower() not in seen:
+            seen.add(str(site.resolve()).lower())
+            roots.append(("venv", site))
+            for pth in site.glob("*.pth"):      # editable-установки
+                for line in read(pth).splitlines():
+                    if line.strip() and not line.startswith(("import ", "#")) and Path(line.strip()).is_dir():
+                        roots.append(("editable", Path(line.strip())))
+    for base in cfg["packages"]:
+        base = Path(base)
+        if base.is_dir():
+            roots.append(("папка пакетов", base))
+            roots += [("папка пакетов", d) for d in sorted(base.iterdir())[:300]
+                      if d.is_dir() and not (d / "__init__.py").exists()]
+    return roots
+
+
+def wheels():
+    return [w for base in config()["packages"] if Path(base).is_dir() for w in sorted(Path(base).glob("**/*.whl"))[:300]]
+
+
+def locate(module, roots=None):
+    parts = module.split(".")
+    for label, root in roots or lib_roots():
+        target = root.joinpath(*parts)
+        for path in (target / "__init__.py", target.with_name(target.name + ".py")):
+            if path.is_file():
+                return label, path
+        if target.is_dir() and any(target.glob("*.py")):
+            return label, target
+    return None, None
+
+
+@tool("Публичное API модуля или библиотеки (классы, методы, сигналы, сигнатуры) без импорта. Ищет в проекте, venv, папке "
+      "пакетов и .whl. Использовать для самописных библиотек вместо догадок.",
+      module="имя модуля, например mylib или mylib.widgets")
+def lib_api(module: str):
+    if not re.match(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$", module):
+        raise KitError("ожидается имя модуля через точки")
+    label, path = locate(module)
+    if path is None:
+        inner = module.replace(".", "/")
+        for whl in wheels():
+            try:
+                with zipfile.ZipFile(str(whl)) as z:
+                    names = z.namelist()
+                    for cand in (inner + "/__init__.py", inner + ".py"):
+                        if cand in names:
+                            text = z.read(cand).decode("utf-8", "replace")
+                            subs = [n for n in names if n.startswith(inner + "/") and n.endswith(".py")][:60]
+                            return clip("%s: внутри %s (не установлен в venv?)\nМодули: %s\n%s" % (
+                                module, whl, ", ".join(subs), "\n".join(describe(ast.parse(text), text))))
+            except (zipfile.BadZipFile, SyntaxError, OSError):
+                continue
+        raise KitError("модуль %s не найден в проекте, venv и папке пакетов. Не выдумывай API: спроси пользователя, "
+                       "где он лежит." % module)
+    out = ["%s: %s (%s)" % (module, path, label)]
+    folder = path if path.is_dir() else path.parent if path.name == "__init__.py" else None
+    if path.is_file():
+        text, tree = parsed(path)
+        out += describe(tree, text) if tree else ["(файл не разбирается)"]
+        if tree and folder:
+            out += ["реэкспорт: %s из %s" % (", ".join(a.name for a in n.names), "." * n.level + (n.module or ""))
+                    for n in tree.body if isinstance(n, ast.ImportFrom)]
+    if folder:
+        subs = sorted(p.stem if p.is_file() else p.name + "/" for p in folder.iterdir()
+                      if (p.suffix == ".py" and p.name != "__init__.py") or (p / "__init__.py").is_file())
+        out.append("Подмодули: " + (", ".join(subs) or "нет"))
+    return clip("\n".join(out), 9000)
+
+
+# ---------------------------------------------------------------- код проекта
+
+@tool("Структура файла: классы, методы, сигналы, функции с номерами строк.", path="путь к .py от корня проекта")
+def outline(path: str):
+    text, tree = parsed(inside(path))
+    if tree is None:
+        raise KitError("файл не разбирается, запусти check")
+    return clip("\n".join(describe(tree, text, private=True)) or "нет классов и функций", 9000)
+
+
+@tool("Где определён и где используется символ. Вызвать перед изменением любой функции или класса.",
+      name="имя функции, класса или метода")
+def symbol(name: str):
+    name = name.split(".")[-1].strip("() ")
+    if not re.match(r"^\w+$", name):
+        raise KitError("ожидается одно имя")
+    defs, uses, rx = [], [], re.compile(r"\b%s\b" % re.escape(name))
+    for path in py_files():
+        text, tree = parsed(path)
+        if name not in text:
+            continue
+        own = set()
+        for node in ast.walk(tree) if tree else ():
+            if isinstance(node, FUNCS + (ast.ClassDef,)) and node.name == name:
+                own.add(node.lineno)
+                defs.append("%s:%d  %s" % (rel(path), node.lineno, signature(node, text)))
+        uses += ["%s:%d  %s" % (rel(path), no, line.strip()[:140]) for no, line in enumerate(text.splitlines(), 1)
+                 if no not in own and rx.search(line)]
+    if not defs and not uses:
+        return "%s в проекте не найден. Может быть в библиотеке: lib_api." % name
+    more = "\n... и ещё %d" % (len(uses) - 50) if len(uses) > 50 else ""
+    return "Определения (%d):\n%s\n\nИспользования (%d):\n%s%s" % (
+        len(defs), "\n".join(defs) or "нет", len(uses), "\n".join(uses[:50]) or "нет", more)
+
+
+def graphify_cmd():
+    folder = Path(venv_python()).parent
+    for exe in (folder / "graphify.exe", folder / "graphify"):
+        if exe.exists():
+            return [str(exe)]
+    found = shutil.which("graphify")
+    return [found] if found else None
+
+
+def graph_dir():
+    """Свой граф в кеше, а если его нет, то готовый граф команды в проекте (только чтение)."""
+    team = PROJECT / "graphify-out"
+    return team if not (GRAPH / "graph.json").exists() and (team / "graph.json").exists() else GRAPH
+
+
+def graph_state():
+    graph = graph_dir() / "graph.json"
+    cmd = graphify_cmd()
+    if not graph.exists():
+        return "графа нет, программа graphify %s" % ("установлена (можно построить: graph action=update)" if cmd else
+                                                      "не найдена; использовать symbol, outline, lib_api")
+    built = graph.stat().st_mtime
+    stale = sum(1 for p in py_files() if p.stat().st_mtime > built + 1)
+    return "граф есть, изменённых после сборки файлов: %d; программа graphify %s" % (
+        stale, "доступна" if cmd else "НЕ найдена (читать %s)" % (graph_dir() / "GRAPH_REPORT.md"))
+
+
+@tool("Граф знаний graphify: проверить наличие, спросить, обновить.",
+      action="status, query, explain, path или update (update строит граф кода локально, без LLM и сети)",
+      text="вопрос для query, имя узла для explain, первый узел для path", target="второй узел для path")
+def graph(action: str = "status", text: str = "", target: str = ""):
+    if action == "status":
+        return graph_state()
+    cmd = graphify_cmd()
+    if not cmd:
+        raise KitError("graphify не установлен. Продолжай с symbol, outline и lib_api.")
+    if action == "update":
+        code, out = run(cmd + ["update", "."], 280, env={"GRAPHIFY_OUT": str(GRAPH)})
+    elif action in ("query", "explain", "path"):
+        if not (graph_dir() / "graph.json").exists():
+            raise KitError("графа ещё нет. Спроси пользователя и вызови action=update.")
+        if not text or text.startswith("-") or target.startswith("-") or (action == "path" and not target):
+            raise KitError("нужен text" + (" и target" if action == "path" else ""))
+        code, out = run(cmd + [action, text] + ([target] if action == "path" else []), 60,
+                        env={"GRAPHIFY_OUT": str(graph_dir())})
+    else:
+        raise KitError("action: status, query, explain, path, update")
+    if code != 0:
+        raise KitError("graphify завершился с кодом %s:\n%s" % (code, clip(out, 2000)))
+    return clip(out, 8000)
+
+
+# ---------------------------------------------------------------- проверки
+
+def changed_files():
+    """Изменённые и новые файлы относительно HEAD, пути от корня проекта."""
+    names = git("diff", "--name-only", "--relative", "HEAD").splitlines()
+    names += git("ls-files", "--others", "--exclude-standard").splitlines()
+    return [n for n in dict.fromkeys(names) if n and (PROJECT / n).is_file() and not n.startswith(".opencode")]
+
+
+def changed_lines(path):
+    lines = set()
+    for m in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", git("diff", "-U0", "HEAD", "--", path), re.M):
+        lines.update(range(int(m.group(1)), int(m.group(1)) + int(m.group(2) or 1)))
+    return lines
+
+
+BLOCKING = re.compile(r"^(time\.sleep|requests\.\w+|subprocess\.(run|call|check_output|check_call)|urllib\.request\.urlopen)$")
+
+
+def qt_lint(tree, text):
+    """Типичные ошибки PyQt/PySide и Python, которые линтеры обычно не видят."""
+    out = []
+    qt6 = bool(re.search(r"\b(PyQt6|PySide6)\b", text))
+    has_qt = bool(re.search(r"\b(PyQt[456]|PySide[26]?|qtpy)\b", text))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                out.append((node.lineno, "голый except: перехватывает и KeyboardInterrupt, указать тип"))
+            elif len(node.body) == 1 and isinstance(node.body[0], ast.Pass) and dotted(node.type) == "Exception":
+                out.append((node.lineno, "except Exception: pass скрывает ошибки"))
+        elif isinstance(node, FUNCS):
+            for d in node.args.defaults + [d for d in node.args.kw_defaults if d]:
+                if isinstance(d, (ast.List, ast.Dict, ast.Set)):
+                    out.append((node.lineno, "изменяемое значение по умолчанию в %s()" % node.name))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            loop = {n.id for n in ast.walk(node.target) if isinstance(n, ast.Name)}
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "connect":
+                    for arg in sub.args:
+                        if isinstance(arg, ast.Lambda):
+                            used = {n.id for n in ast.walk(arg.body) if isinstance(n, ast.Name)}
+                            bound = {a.arg for a in arg.args.args + arg.args.kwonlyargs}
+                            for var in sorted((used & loop) - bound):
+                                out.append((sub.lineno, "lambda в цикле захватит последнее значение %s: писать lambda *_, %s=%s: ..." % (var, var, var)))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "connect" and node.args and isinstance(node.args[0], ast.Call) \
+                    and dotted(node.args[0].func).startswith("self."):
+                out.append((node.lineno, "connect(self.метод()) вызывает метод сразу: убрать скобки"))
+            elif qt6 and node.func.attr == "exec_":
+                out.append((node.lineno, "exec_() нет в PyQt6: использовать exec()"))
+        elif isinstance(node, ast.ClassDef) and has_qt:
+            bases = [dotted(b).split(".")[-1] for b in node.bases]
+            if not any(re.match(r"Q[A-Z]", b) for b in bases):
+                continue
+            worker = any(b in ("QThread", "QRunnable") for b in bases)
+            for fn in node.body:
+                if not isinstance(fn, FUNCS):
+                    continue
+                calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call)]
+                if fn.name == "__init__" and not any(
+                        isinstance(c.func, ast.Attribute) and c.func.attr in ("__init__", "setupUi") and
+                        (c.func.attr == "__init__") for c in calls):
+                    out.append((fn.lineno, "%s.__init__ не вызывает super().__init__(): Qt-объект не создан" % node.name))
+                if not worker:
+                    out += [(c.lineno, "%s в %s.%s блокирует интерфейс: вынести в поток" % (dotted(c.func), node.name, fn.name))
+                            for c in calls if BLOCKING.match(dotted(c.func))]
+    return sorted(set(out))
+
+
+@tool("Статическая проверка: синтаксис, типичные ошибки Qt, плюс ruff/flake8/mypy, если они есть в venv.",
+      path="файл от корня проекта; пусто = все изменённые файлы")
+def check(path: str = ""):
+    files = [rel(inside(path))] if path else [f for f in changed_files() if f.endswith((".py", ".pyw"))]
+    if not files:
+        return "Изменённых .py файлов нет (или это не git-репозиторий: передай path)."
+    out = ["Файлы: " + ", ".join(files)]
+    for name in files:
+        text = read(PROJECT / name)
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError) as e:
+            out.append("ОШИБКА %s:%s %s" % (name, getattr(e, "lineno", "?"), e))
+            continue
+        out += ["%s:%d %s" % (name, no, msg) for no, msg in qt_lint(tree, text)]
+    py, ran = venv_python(), []
+    for module, args in (("ruff", ["check", "--no-cache", "--output-format=concise"]), ("flake8", []),
+                         ("mypy", ["--no-error-summary", "--cache-dir", os.devnull])):
+        if module == "flake8" and "ruff" in ran:
+            continue
+        if module == "mypy" and not ((PROJECT / "mypy.ini").exists() or "[tool.mypy]" in read(PROJECT / "pyproject.toml")
+                                     or "[mypy" in read(PROJECT / "setup.cfg")):
+            continue        # без настроек в проекте mypy даст только шум
+        if run([py, "-c", "import importlib.util,sys;sys.exit(importlib.util.find_spec(%r) is None)" % module], 20)[0]:
+            continue
+        ran.append(module)
+        code, text = run([py, "-m", module] + args + files, 120)
+        out.append("%s: %s" % (module, "чисто" if code == 0 else "таймаут" if code is None else "\n" + clip(text, 3000)))
+    out.append("Внешние линтеры: " + (", ".join(ran) or "в venv не найдены, выполнены только встроенные проверки"))
+    return "\n".join(out)
+
+
+def test_cmd(target="", quick=False):
+    py = venv_python()
+    if run([py, "-c", "import pytest"], 30)[0] == 0:
+        return [py, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"] + (["-x"] if quick else []) + target.split()
+    if target:
+        name = target.split("::")[0]
+        return [py, "-m", "unittest", re.sub(r"\.py$", "", name).replace("\\", "/").replace("/", ".")]
+    start = "tests" if (PROJECT / "tests").is_dir() else "."
+    return [py, "-m", "unittest", "discover", "-s", start] + (["-t", "."] if (PROJECT / start / "__init__.py").exists() else [])
+
+
+def bad_target(target):
+    return any(t.startswith("-") for t in target.split())
+
+
+@tool("Запускает тесты в venv проекта (pytest, иначе unittest), окна Qt не показываются.",
+      target="файл или файл::тест; пусто = все тесты", timeout="секунд, по умолчанию 300")
+def run_tests(target: str = "", timeout: int = 300):
+    if bad_target(target):
+        raise KitError("ключи командной строки в target запрещены, только пути к тестам")
+    cmd = test_cmd(target)
+    began = time.time()
+    code, out = run(cmd, max(5, min(timeout, 580)), env=test_env())
+    verdict = "ТАЙМАУТ: тест завис (модальный диалог, exec() или бесконечный цикл?)" if code is None else \
+        "ПРОШЛИ" if code == 0 else "ТЕСТЫ НЕ НАЙДЕНЫ" if code == 5 or "Ran 0 tests" in out else "УПАЛИ (код %s)" % code
+    hints = []
+    for mod in sorted(set(re.findall(r"No module named '([\w.]+)'", out))):
+        label, path = locate(mod.split(".")[0], [r for r in lib_roots() if r[0] == "папка пакетов"])
+        whl = [w.name for w in wheels() if w.name.lower().startswith(mod.split(".")[0].lower())]
+        if path:
+            hints.append("%s лежит в папке пакетов (%s): можно включить setup key=packages_on_path value=true" % (mod, path))
+        elif whl:
+            hints.append("%s есть как wheel: %s. Предложи пользователю поставить его офлайн (pip install --no-index)" % (mod, whl[0]))
+        else:
+            hints.append("%s не найден ни в venv, ни в папке пакетов: спроси пользователя" % mod)
+    return "%s за %.1f с\nКоманда: %s\n%s%s" % (verdict, time.time() - began, " ".join(cmd), clip(out),
+                                               "\nПодсказки:\n- " + "\n- ".join(hints) if hints else "")
+
+
+SWAPS = {ast.Lt: ("<", "<="), ast.LtE: ("<=", "<"), ast.Gt: (">", ">="), ast.GtE: (">=", ">"), ast.Eq: ("==", "!="),
+         ast.NotEq: ("!=", "=="), ast.In: ("in", "not in"), ast.Is: ("is", "is not"),
+         ast.And: ("and", "or"), ast.Or: ("or", "and"), ast.Add: ("+", "-"), ast.Sub: ("-", "+"), ast.Mult: ("*", "+")}
+
+
+def mutants(text):
+    """[(строка, описание, новый текст)]: по одной маленькой поломке."""
+    raw = text.encode("utf-8")
+    starts = [0]
+    for line in raw.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+    begin = lambda n: starts[n.lineno - 1] + n.col_offset
+    end = lambda n: starts[n.end_lineno - 1] + n.end_col_offset
+    out = []
+
+    def swap(a, b, op, lineno):
+        if type(op) not in SWAPS:
+            return
+        old, new = SWAPS[type(op)]
+        gap = raw[a:b]
+        word = (rb"\b%s\b" if old.isalpha() else rb"%s") % re.escape(old.encode())
+        m = re.search(word, gap)
+        if m and b"#" not in gap:
+            out.append((lineno, "%s -> %s" % (old, new), raw[:a + m.start()] + new.encode() + raw[a + m.end():]))
+
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Compare):
+            swap(end(node.left), begin(node.comparators[0]), node.ops[0], node.lineno)
+        elif isinstance(node, ast.BoolOp):
+            swap(end(node.values[0]), begin(node.values[1]), node.op, node.lineno)
+        elif isinstance(node, ast.BinOp) and not isinstance(node.left, (ast.Constant, ast.JoinedStr)):
+            swap(end(node.left), begin(node.right), node.op, node.lineno)
+        elif isinstance(node, ast.Return) and node.value is not None and not (
+                isinstance(node.value, ast.Constant) and node.value.value is None):
+            out.append((node.lineno, "return ... -> return None", raw[:begin(node.value)] + b"None" + raw[end(node.value):]))
+        elif isinstance(node, ast.If):
+            out.append((node.lineno, "условие if -> not (...)", raw[:begin(node.test)] + b"(not (" + raw[begin(node.test):end(node.test)]
+                        + b"))" + raw[end(node.test):]))
+    good = []
+    for no, what, data in sorted(out, key=lambda m: m[0]):
+        try:
+            ast.parse(data.decode("utf-8"))
+            good.append((no, what, data.decode("utf-8")))
+        except SyntaxError:
+            pass
+    return good
+
+
+@tool("Объективная проверка силы тестов: во временной копии проекта ломает код по одной операции и смотрит, упадут ли тесты. "
+      "Выжившие поломки = тесты слабые. Рабочие файлы не трогает.",
+      path="проверяемый файл с кодом", tests="файл тестов; пусто = все тесты",
+      limit="сколько поломок, по умолчанию 10", budget="общий лимит секунд, по умолчанию 90")
+def test_strength(path: str, tests: str = "", limit: int = 10, budget: int = 90):
+    if bad_target(tests):
+        raise KitError("ключи командной строки в tests запрещены")
+    source = inside(path)
+    name, text = rel(source), read(source)
+    try:
+        pool = mutants(text)
+    except SyntaxError as e:
+        raise KitError("синтаксическая ошибка: %s" % e)
+    lines = changed_lines(name)
+    focus = [m for m in pool if m[0] in lines]
+    pool = focus or pool
+    if not pool:
+        return "В файле нет логики, которую можно проверить поломками."
+    limit = max(1, min(limit, 40))
+    picked = pool if len(pool) <= limit else [pool[i * len(pool) // limit] for i in range(limit)]
+    deadline = time.time() + max(20, min(budget, 500))
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="devkit-", dir=str(SCRATCH)))
+    try:
+        first, size = tmp / "0" / "p", 0
+        for base, dirs, files in os.walk(str(PROJECT)):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (Path(base) / d / "pyvenv.cfg").exists()]
+            dest = first / Path(base).relative_to(PROJECT)
+            dest.mkdir(parents=True, exist_ok=True)
+            for f in files:
+                src = Path(base) / f
+                size += src.stat().st_size
+                if size > 500 * 1024 * 1024:
+                    raise KitError("проект больше 500 МБ, проверка поломками не запускалась")
+                shutil.copy2(str(src), str(dest / f))
+        cmd = test_cmd(tests, quick=True)
+
+        def attempt(copy, code_text):
+            (copy / name).write_bytes(code_text.encode("utf-8"))
+            own = str(copy.parent / "t")        # свой TEMP, чтобы параллельные копии не делили файлы
+            os.makedirs(own, exist_ok=True)
+            env = dict(test_env(copy), TEMP=own, TMP=own, TMPDIR=own)
+            return run(cmd, max(5, min(60, deadline - time.time())), cwd=copy, env=env)
+
+        # файл в cp1251 станет utf-8, поэтому объявление кодировки меняем
+        fix = lambda t: re.sub(r"\A((?:.*\n)?.*coding[:=]\s*)[-\w.]+", r"\1utf-8", t)
+        code, out = attempt(first, fix(text))
+        if code != 0:
+            return "Оценить нельзя: в копии проекта тесты не проходят и без поломок (сначала добейся зелёных run_tests).\n" + clip(out, 2500)
+        future = max([n.end_lineno for n in ast.parse(text).body if isinstance(n, ast.ImportFrom) and n.module == "__future__"] or [0])
+        code, _ = attempt(first, "raise RuntimeError('devkit canary')\n" + text if not future else
+                          "\n".join(text.split("\n")[:future] + ["raise RuntimeError('devkit canary')"]))
+        if code == 0:
+            return "СЛАБО: тесты вообще не импортируют %s. Нужны тесты, которые вызывают этот код." % name
+        (first / name).write_bytes(fix(text).encode("utf-8"))
+        copies = [first]
+        if size < 50 * 1024 * 1024:
+            for i in range(1, min(4, (os.cpu_count() or 2) // 2, len(picked))):
+                shutil.copytree(str(first), str(tmp / str(i) / "p"))
+                copies.append(tmp / str(i) / "p")
+        with ThreadPoolExecutor(len(copies)) as pool_:
+            # тесты могут делить порт или базу: тогда параллельный прогон врёт, и мы идём по одному
+            if len(copies) > 1 and any(c != 0 for c, _ in pool_.map(lambda c: attempt(c, fix(text)), copies)):
+                copies = [first]
+            free = queue.Queue()
+            for c in copies:
+                free.put(c)
+
+            def judge(item):
+                copy = free.get()
+                try:
+                    return None if deadline - time.time() < 3 else attempt(copy, fix(item[2]))[0] == 0
+                finally:
+                    free.put(copy)
+            verdicts = list(pool_.map(judge, picked))
+    finally:
+        shutil.rmtree(str(tmp), ignore_errors=True)
+    done = sum(v is not None for v in verdicts)
+    killed = sum(v is False for v in verdicts)
+    alive = ["%s:%d  %s   | %s" % (name, m[0], m[1], text.splitlines()[m[0] - 1].strip()[:90])
+             for m, v in zip(picked, verdicts) if v]
+    if not done:
+        return "Не хватило времени: увеличь budget или укажи конкретный файл tests."
+    score = 100 * killed // done
+    verdict = "ХОРОШО" if score >= 80 else "СРЕДНЕ" if score >= 60 else "СЛАБО"
+    text = "%s: поймано %d из %d поломок (%d%%), область: %s" % (
+        verdict, killed, done, score, "изменённые строки" if focus else "весь файл")
+    if done < len(picked):
+        text += "\nПроверено не всё: кончилось время (%d из %d)" % (done, len(picked))
+    if alive:
+        text += "\nТесты НЕ заметили:\n" + "\n".join(alive) + "\nДобавь тесты на эти строки. Поломка, не меняющая поведение, допустима: объясни почему."
+    return text
+
+
+# ---------------------------------------------------------------- шаблоны
+
+def templates_dir():
+    value = config()["templates"]
+    if not value:
+        raise KitError("папка с шаблонами не задана. Спроси путь и вызови setup key=templates value=<путь>")
+    path = Path(value)
+    return (path if path.is_absolute() else PROJECT / path).resolve()
+
+
+@tool("Шаблоны функций и операций проекта. Без аргумента список, с аргументом текст шаблона. Смотреть ДО написания нового кода.",
+      name="имя файла шаблона")
+def patterns(name: str = ""):
+    base = templates_dir()
+    files = sorted(base.glob("**/*.md")) if base.is_dir() else []
+    if not name:
+        rows = []
+        for f in files[:100]:
+            title = next((l.lstrip("# ").strip() for l in read(f).splitlines() if l.startswith("#")), "")
+            rows.append("- %s: %s" % (f.relative_to(base).as_posix(), title))
+        return "\n".join(rows) or "Шаблонов пока нет в %s" % base
+    hit = [f for f in files if name in (f.relative_to(base).as_posix(), f.name, f.stem)]
+    if not hit:
+        raise KitError("нет шаблона %r, вызови patterns без аргументов" % name)
+    return clip(read(hit[0]), 12000)
+
+
+def project_names():
+    """Имена, привязанные к конкретике проекта. Базовые классы и повторяющиеся методы сюда не входят."""
+    defs, bases, methods = Counter(), Counter(), Counter()
+    for path in py_files():
+        _, tree = parsed(path)
+        for node in ast.walk(tree) if tree else ():
+            if isinstance(node, ast.ClassDef):
+                defs[node.name] += 1
+                bases.update(dotted(b).split(".")[-1] for b in node.bases)
+                methods.update(n.name for n in node.body if isinstance(n, FUNCS))
+        for node in tree.body if tree else ():
+            if isinstance(node, FUNCS):
+                defs[node.name] += 1
+            elif isinstance(node, ast.Assign):
+                defs.update(t.id for t in node.targets if isinstance(t, ast.Name) and t.id.isupper())
+    once = {n for n, c in methods.items() if c == 1 and "_" in n.strip("_") and not n.startswith("__")}
+    return {n for n, c in defs.items() if len(n) > 3 and bases[n] < 2 and n != "main"} | once
+
+
+LEAKS = [("адрес почты", re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")), ("URL", re.compile(r"https?://[^\s)>\"']+")),
+         ("IP-адрес", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")), ("путь Windows", re.compile(r"\b[A-Za-z]:\\+\w[^\s\"']*")),
+         ("домашний путь", re.compile(r"/(?:home|Users)/\w+")), ("номер задачи", re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")),
+         ("секрет", re.compile(r"(?i)\b(?:password|passwd|token|secret|api_?key)\s*[=:]\s*[\"'][^\"'<{]+[\"']"))]
+
+
+@tool("Сохраняет ОБЕЗЛИЧЕННЫЙ шаблон в папку шаблонов. Отклоняет текст с именами из проекта, путями, адресами. "
+      "Существующий файл не перезаписывает: только дополняет.",
+      file="имя файла, например operation_with_progress.md", content="markdown в том же стиле, что и существующие шаблоны",
+      allow="через запятую: общие имена, которые можно оставить (например базовый класс библиотеки)")
+def pattern_save(file: str, content: str, allow: str = ""):
+    base = templates_dir()
+    path = (base / file).resolve()
+    if path.suffix != ".md" or base not in path.parents:
+        raise KitError("нужен .md файл внутри папки шаблонов")
+    if len(content.strip()) < 40:
+        raise KitError("слишком короткий шаблон")
+    allowed = {a.strip() for a in allow.split(",") if a.strip()}
+    found = sorted((set(re.findall(r"[^\W\d]\w+", content)) & project_names()) - allowed)
+    problems = ["имя из проекта: %s" % n for n in found[:20]]
+    for title, rx in LEAKS:
+        problems += ["%s: %s" % (title, m) for m in dict.fromkeys(rx.findall(content)) if m not in allowed][:5]
+    if problems:
+        raise KitError("шаблон привязан к конкретике, НЕ сохранён:\n- " + "\n- ".join(problems) +
+                       "\nЗамени на заглушки вида <ИмяОперации>, <параметр>. Если имя действительно общее, передай его в allow.")
+    if path.exists():
+        old = read(path)
+        if content.strip() in old:
+            return "Такой текст в шаблоне уже есть, ничего не изменено."
+        backup(path)
+        write(path, old.rstrip() + "\n\n" + content.strip() + "\n")
+        return "Дополнен %s (прежняя версия в %s)" % (path, HISTORY)
+    write(path, content.strip() + "\n")
+    return "Создан %s" % path
+
+
+# ---------------------------------------------------------------- самообучение
+
+ROLES = ("dev", "tester", "reviewer")
+R_BEGIN, R_END = "<!-- RULES:BEGIN -->", "<!-- RULES:END -->"
+MAX_RULES = 30
+
+
+def load_rules(role):
+    path = AGENTS / (role + ".md")
+    if role not in ROLES or not path.exists():
+        raise KitError("role: " + ", ".join(ROLES))
+    text = path.read_text(encoding="utf-8")
+    if R_BEGIN not in text or R_END not in text:
+        raise KitError("в %s пропали метки RULES, переустанови набор" % path)
+    head, rest = text.split(R_BEGIN, 1)
+    body, tail = rest.split(R_END, 1)
+    return path, head, [l for l in body.splitlines() if l.startswith("- R")], tail
+
+
+def save_rules(path, head, rules, tail):
+    backup(path)
+    write(path, head + R_BEGIN + "\n" + "".join(r + "\n" for r in rules) + R_END + tail)
+
+
+@tool("Дописывает правило прямо в инструкцию агента, чтобы ошибка не повторилась. Вызывать, когда роль что-то пропустила.",
+      role="tester, reviewer, dev или both (tester и reviewer)", rule="проверяемое правило: что делать и когда, без имён из задачи",
+      why="какой промах его вызвал, одной фразой")
+def rule_add(role: str, rule: str, why: str):
+    rule, why = " ".join(rule.split()), " ".join(why.split())
+    if not 20 <= len(rule) <= 400 or not 5 <= len(why) <= 300:
+        raise KitError("rule: 20-400 символов, why: 5-300")
+    if "<!--" in rule + why:
+        raise KitError("метки <!-- недопустимы")
+    out = []
+    for one in ("tester", "reviewer") if role == "both" else (role,):
+        path, head, rules, tail = load_rules(one)
+        same = [r for r in rules if difflib.SequenceMatcher(None, r.split("): ", 1)[-1].split(" Почему: ")[0].lower(), rule.lower()).ratio() > 0.8]
+        if same:
+            out.append("%s: похожее правило уже есть, его не соблюдают. Сделай формулировку конкретнее (rule_remove + rule_add): %s" % (one, same[0]))
+            continue
+        if len(rules) >= MAX_RULES:
+            out.append("%s: уже %d правил, модель начнёт их терять. Объедини похожие: rules, rule_remove, rule_add." % (one, MAX_RULES))
+            continue
+        num = max([int(re.match(r"- R(\d+)", r).group(1)) for r in rules] or [0]) + 1
+        rules.append("- R%d (%s): %s Почему: %s" % (num, datetime.date.today(), rule, why))
+        save_rules(path, head, rules, tail)
+        out.append("%s: добавлено R%d. Подействует в новых поручениях." % (one, num))
+    return "\n".join(out)
+
+
+@tool("Показывает выученные правила роли.", role="tester, reviewer или dev")
+def rules(role: str):
+    return "\n".join(load_rules(role)[2]) or "выученных правил пока нет"
+
+
+@tool("Удаляет выученное правило (дубль, устарело, мешает). Прежняя версия остаётся в history.",
+      role="tester, reviewer или dev", number="номер: 3 для R3")
+def rule_remove(role: str, number: int):
+    path, head, items, tail = load_rules(role)
+    left = [r for r in items if not r.startswith("- R%d " % number)]
+    if len(left) == len(items):
+        raise KitError("нет правила R%d" % number)
+    save_rules(path, head, left, tail)
+    return "R%d удалено у %s" % (number, role)
+
+
+# ---------------------------------------------------------------- память
+
+@tool("Память между чатами. kind=task: текущая задача целиком (заменяет прошлую). kind=fact: короткий факт о проекте или решение.",
+      kind="task или fact", text="для task: цель, критерии, сделано, осталось. Для fact: одна фраза")
+def remember(kind: str, text: str):
+    text = text.strip()
+    if not text:
+        raise KitError("пустой текст")
+    if kind == "task":
+        backup(MEMORY / "TASK.md")
+        write(MEMORY / "TASK.md", text + "\n")
+    elif kind == "fact":
+        path = MEMORY / "NOTES.md"
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
+        line = " ".join(text.split())[:400]
+        if line in old:
+            return "уже записано"
+        write(path, old + "- %s: %s\n" % (datetime.date.today(), line))
+    else:
+        raise KitError("kind: task или fact")
+    make_brief()
+    return "записано, попадёт в сводку следующего чата"
+
+
+def imports_summary(files):
+    own = {p.stem for p in files} | {p.parent.name for p in files}
+    std = set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names)
+    found = Counter()
+    for path in files:
+        _, tree = parsed(path)
+        mods = set()
+        for node in ast.walk(tree) if tree else ():
+            if isinstance(node, ast.Import):
+                mods.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                mods.add(node.module.split(".")[0])
+        found.update(m for m in mods if m not in own and m not in std)
+    roots = lib_roots()
+    return [(m, c, locate(m, roots)[0] or "НЕ НАЙДЕН") for m, c in found.most_common(15)]
+
+
+def make_brief():
+    cfg, files = config(), py_files()
+    texts = [(p, parsed(p)[0]) for p in files]
+    qt = Counter(q for _, t in texts for q in set(re.findall(r"\b(PyQt[456]|PySide[26]|qtpy)\b", t)))
+    tree = Counter()
+    for p in files:
+        parts = rel(p).split("/")[:-1]
+        tree["/".join(parts[:2]) or "."] += 1
+    entries = [rel(p) for p, t in texts if "QApplication(" in t or re.search(r"__name__\s*==\s*[\"']__main__", t)]
+    toml = read(PROJECT / "pyproject.toml")
+    private = re.findall(r"^\s*([\w.-]+)\s*=\s*\{[^}\n]*\b(?:path|git|source|url)\s*=", toml, re.M)
+    tests = [rel(p) for p in files if p.name.startswith("test_") or p.name.endswith("_test.py")]
+    out = ["# Сводка проекта (создана devkit %s)" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "",
+           "- Корень: %s" % PROJECT,
+           "- Папка для временных файлов: %s" % SCRATCH,
+           "- Python для запуска: %s" % venv_python(cfg),
+           "- Папки пакетов: %s" % (", ".join(cfg["packages"]) or "не заданы"),
+           "- Файлов .py: %d, тестовых: %d" % (len(files), len(tests)),
+           "- Qt: %s" % (", ".join("%s (%d файлов)" % x for x in qt.most_common()) or "не найден"),
+           "- Файлов .ui: %d" % sum(1 for b, d, f in _walk() for n in f if n.endswith(".ui")),
+           "- graphify: " + graph_state(),
+           "- Точки входа: " + (", ".join(entries[:8]) or "не найдены"),
+           "- Настройки: " + (", ".join(n for n in ("pyproject.toml", "poetry.lock", "setup.cfg", "pytest.ini", "tox.ini",
+                                                    "mypy.ini", "ruff.toml", ".pre-commit-config.yaml", "README.md",
+                                                    "CONTRIBUTING.md") if (PROJECT / n).exists()) or "нет"),
+           "", "## Где код", *["- %s: %d" % x for x in tree.most_common(14)],
+           "", "## Внешние модули (файлов, где найден)", *["- %s: %d, %s" % x for x in imports_summary(files)]]
+    if private:
+        out.append("Из внутренних источников в pyproject (вероятно, самописные): " + ", ".join(private[:20]))
+    branch = git("branch", "--show-current")
+    if branch or git("rev-parse", "--git-dir"):
+        dirty = changed_files()
+        stats, examples = commit_style()
+        out += ["", "## Git", "- Ветка: %s, незакоммиченных файлов: %d" % (branch or "(без ветки)", len(dirty))]
+        out += ["- изменён: " + d for d in dirty[:8]] + stats[1:] + ["- пример: " + e for e in examples[:4]]
+    if cfg["templates"]:
+        out += ["", "## Шаблоны (инструмент patterns)", clip(patterns(), 1200)]
+    if PLUGIN_ERRORS:
+        out += ["", "## Сломанные свои инструменты", *["- %s: %s" % x for x in PLUGIN_ERRORS.items()]]
+    for title, name, limit in (("Текущая задача", "TASK.md", 2000), ("Заметки", "NOTES.md", 2500)):
+        path = MEMORY / name
+        if path.exists():
+            out += ["", "## " + title, path.read_text(encoding="utf-8")[-limit:].strip()]
+    text = "\n".join(out) + "\n"
+    path = MEMORY / "BRIEF.md"
+    old = path.read_text(encoding="utf-8") if path.exists() else ""
+    if old.split("\n", 1)[-1] != text.split("\n", 1)[-1]:      # OpenCode заново шлёт изменённый файл модели
+        write(path, text)
+    return text
+
+
+def _walk():
+    for base, dirs, files in os.walk(str(PROJECT)):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        yield base, dirs, files
+
+
+@tool("Свежая сводка: где находимся, устройство проекта, библиотеки, git, шаблоны, текущая задача.")
+def brief():
+    return make_brief()
+
+
+@tool("Меняет настройку путей. Вызывать только по словам пользователя.",
+      key="python, venv, packages (несколько через ;), templates или packages_on_path", value="путь или true/false")
+def setup(key: str, value: str):
+    cfg, value = config(), value.strip().strip('"')
+    if key == "packages_on_path":
+        cfg[key] = value.lower() in ("1", "true", "yes", "да")
+    elif key == "packages":
+        cfg[key] = [v.strip() for v in value.split(";") if v.strip()]
+        bad = [v for v in cfg[key] if not Path(v).is_dir()]
+        if bad:
+            raise KitError("нет папки: " + ", ".join(bad))
+    elif key in ("python", "venv", "templates"):
+        path = Path(value)
+        if key == "python" and not path.is_file():
+            raise KitError("нет файла " + value)
+        if key == "venv" and not any((path / r).exists() for r in ("Scripts/python.exe", "bin/python")):
+            raise KitError("в %s нет Scripts/python.exe или bin/python: нужен корень виртуального окружения" % value)
+        if key == "templates" and path.is_file():
+            raise KitError("templates должно быть папкой")
+        cfg[key] = value
+    else:
+        raise KitError("key: python, venv, packages, templates, packages_on_path")
+    write(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    make_brief()
+    return "%s = %s" % (key, cfg[key])
+
+
+# ---------------------------------------------------------------- свои инструменты
+
+def load_plugins():
+    """Подключает tools/*.py. Сломанный файл не роняет сервер и не портит остальные."""
+    for name in [n for n in TOOLS if n not in CORE]:
+        del TOOLS[name]
+    PLUGIN_ERRORS.clear()
+    for path in sorted(CUSTOM.glob("*.py")) if CUSTOM.is_dir() else []:
+        before = dict(TOOLS)
+        try:
+            spec = importlib.util.spec_from_file_location("devkit_tool_" + path.stem, str(path))
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+            clash = [n for n in before if TOOLS.get(n) is not before[n]]
+            if clash:
+                raise KitError("имя уже занято: " + ", ".join(clash))
+        except BaseException as e:      # даже SystemExit из чужого файла не должен убить сервер
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            TOOLS.clear()
+            TOOLS.update(before)
+            PLUGIN_ERRORS[path.name] = "%s: %s" % (type(e).__name__, e)
+
+
+@tool("Добавляет новый инструмент в этот MCP-сервер, не меняя ядро. Код сначала проверяется в отдельном процессе; "
+      "если он сломан, ничего не сохраняется. Формат в навыке mcp-tool.",
+      name="имя файла латиницей без .py", code="полный код модуля с @tool")
+def tool_new(name: str, code: str):
+    if not re.match(r"^[a-z][a-z0-9_]{2,40}$", name):
+        raise KitError("name: латиница, цифры и _, от 3 символов")
+    try:
+        ast.parse(code)
+    except SyntaxError as e:
+        raise KitError("синтаксическая ошибка: %s" % e)
+    path = CUSTOM / (name + ".py")
+    probe = ("import sys;sys.path.insert(0,%r);import kit;kit.load_plugins();n=set(kit.TOOLS)-kit.CORE;"
+             "e=kit.PLUGIN_ERRORS;print(e or sorted(n));sys.exit(bool(e) or not n)") % str(HERE)
+    old = path.read_text(encoding="utf-8") if path.exists() else None
+    backup(path)
+    write(path, code.rstrip() + "\n")
+    before = set(TOOLS)
+    status, out = run([sys.executable, "-c", probe], 30)
+    if status == 0:
+        load_plugins()
+        mine = [n for n, t in TOOLS.items() if t["func"].__module__ == "devkit_tool_" + name]
+        if mine:
+            fresh = sorted(set(TOOLS) - before)
+            return "Готово: %s. %sЕсли инструмент не появился в списке, перезапусти OpenCode." % (
+                ", ".join(mine), "Новые: %s. " % ", ".join(fresh) if fresh else "")
+        out = "в файле нет ни одной функции с @tool"
+    if old is None:
+        path.unlink()
+    else:
+        write(path, old)
+    load_plugins()
+    raise KitError("не сохранено, прежнее состояние восстановлено: %s" % (out or "таймаут").strip())
+
+
+CORE = set(TOOLS)
+
+
+def main(argv):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    load_plugins()
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("python kit.py <инструмент> ключ=значение ...\n")
+        for name, spec in TOOLS.items():
+            print("%s(%s)\n    %s" % (name, ", ".join(spec["schema"]["properties"]), spec["description"]))
+        return 0
+    bad = [a for a in argv[1:] if "=" not in a]
+    if bad:
+        print("аргументы пишутся как ключ=значение: %s" % bad[0])
+        return 2
+    try:
+        print(call(argv[0], dict(a.split("=", 1) for a in argv[1:])))
+        return 0
+    except KitError as e:
+        print("ОШИБКА: %s" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    # свои инструменты делают "from kit import tool": реестр должен быть один
+    sys.path.insert(0, str(HERE))
+    import kit
+    sys.exit(kit.main(sys.argv[1:]))
