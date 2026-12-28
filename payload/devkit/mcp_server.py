@@ -21,20 +21,46 @@ def send(message):
     OUT.flush()
 
 
+READONLY = {"git_style", "lib_api", "outline", "symbol", "check", "patterns", "rules", "build_info", "doctor", "h5_tree", "notes"}
+
+# в OpenCode это команды /devkit:имя
+PROMPTS = {
+    "continue": ("Продолжить работу с накопленным", "Вызови brief, затем patterns. Прочитай текущую задачу и заметки и коротко "
+                 "перескажи, на чём остановились. Накопленные шаблоны и заметки только дополняй."),
+    "setup": ("Первая настройка", "Вызови doctor и build_info. Объясни простыми словами, чего не хватает, и спрашивай "
+              "недостающие пути и адрес модели по одному. Настройки меняй только по моим ответам."),
+    "memory": ("Показать, что помнит агент", "Вызови memory_report и дай мне путь к странице."),
+    "notes": ("Разложить знания о проекте по темам", "Вызови notes и brief. Если тем нет или они неполные, изучи проект "
+              "(README и документацию, build_info, outline, lib_api; широкий поиск отдай explore) и заведи темы по смыслу "
+              "через note_save: architecture, build, testing, libraries, operations, conventions и другие, если нужны. "
+              "Пиши только проверенное по коду, с путями; чего не знаешь, спроси. Разрозненные заметки NOTES.md разнеси "
+              "по темам. Пустые темы не создавай."),
+    "design": ("Дизайн или редизайн окна", "Загрузи навык ui-design и действуй по нему: спроси, какое окно и для какой задачи "
+               "человека, сделай 3 разных варианта через design_variants и жди моего выбора. Код не меняй, пока я не выбрал."),
+    "graph": ("Обновить и показать граф", "Вызови graph action=update и дай мне путь к viewer.html."),
+}
+
+
 def tool_list():
-    return [{"name": n, "description": t["description"], "inputSchema": t["schema"]} for n, t in kit.TOOLS.items()]
+    return [{"name": n, "description": t["description"], "inputSchema": t["schema"],
+             "annotations": {"readOnlyHint": n in READONLY, "openWorldHint": False}} for n, t in kit.TOOLS.items()]
 
 
 def handle(method, params):
     if method == "initialize":
         asked = params.get("protocolVersion")
         return {"protocolVersion": asked if asked in VERSIONS else VERSIONS[0],
-                "capabilities": {"tools": {"listChanged": True}},
+                "capabilities": {"tools": {"listChanged": True}, "prompts": {}},
                 "serverInfo": {"name": "devkit", "version": "1.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":
         return {"tools": tool_list()}
+    if method == "prompts/list":
+        return {"prompts": [{"name": n, "description": d} for n, (d, _) in PROMPTS.items()]}
+    if method == "prompts/get" and params.get("name") in PROMPTS:
+        description, text = PROMPTS[params["name"]]
+        return {"description": description, "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
     if method == "tools/call":
         before = set(kit.TOOLS)
         try:
@@ -50,8 +76,14 @@ def handle(method, params):
 
 
 def refresh():
+    for job in (kit.snapshot_templates, kit.make_brief, kit.memory_report):    # к первому сообщению нового чата сводка уже свежая
+        try:
+            job()
+        except Exception:
+            traceback.print_exc()
     try:
-        kit.make_brief()        # к первому сообщению нового чата сводка уже свежая
+        if kit.graph_refresh():
+            kit.make_brief()
     except Exception:
         traceback.print_exc()
 

@@ -78,6 +78,7 @@ def main():
     ap.add_argument("--templates", help="папка с .md шаблонами")
     ap.add_argument("--cache", help="где хранить всё, что связано с ИИ (по умолчанию %s)" % DEFAULT_CACHE)
     ap.add_argument("--model", help="модель для агентов, провайдер/модель; без ключа берётся выбранная в чате")
+    ap.add_argument("--tests", choices=("auto", "manual"), help="manual: тесты запускаете только вы")
     ap.add_argument("--force", action="store_true", help="заменить чужих агентов с именами dev, tester, reviewer (с копией)")
     a = ap.parse_args()
     talk = a.project is None
@@ -116,6 +117,12 @@ def main():
     elif talk:
         cfg["packages"] = [p.strip() for p in ask("Папки с пакетами через ; (пусто = нет)", ";".join(cfg["packages"])).split(";") if p.strip()]
     cfg["templates"] = a.templates or (ask("Папка с .md шаблонами (пусто = нет)", cfg["templates"]) if talk else cfg["templates"])
+
+    if a.tests:
+        cfg["tests"] = a.tests
+    elif talk:
+        own = ask("Запускать тесты самому агенту? (да/нет)", "да" if cfg.get("tests") == "auto" else "нет")
+        cfg["tests"] = "auto" if own.lower().startswith(("д", "y")) else "manual"
 
     if not Path(cfg["python"]).is_file():
         stop("нет файла %s" % cfg["python"])
@@ -164,7 +171,8 @@ def main():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(str(item), str(dest))
         shutil.rmtree(str(old_kit))
-    names = {"agents/" + f.name for f in agents} | {"commands/" + f.name for f in commands} | {"skills/mcp-tool/SKILL.md", "plugins/devkit-check.js"}
+    names = {"agents/" + f.name for f in agents} | {"commands/" + f.name for f in commands} | {"skills/mcp-tool/SKILL.md", "skills/ui-design/SKILL.md",
+                                                              "plugins/devkit-check.js"}
     if made_config:
         names.add("opencode.json")
     if not linked:
@@ -210,8 +218,9 @@ def main():
     for f in commands:
         save(root / "commands" / f.name, f.read_text(encoding="utf-8"))
     save(root / "skills" / "mcp-tool" / "SKILL.md", place((SRC / "skills" / "mcp-tool" / "SKILL.md").read_text(encoding="utf-8")))
+    save(root / "skills" / "ui-design" / "SKILL.md", (SRC / "skills" / "ui-design" / "SKILL.md").read_text(encoding="utf-8"))
     save(root / "plugins" / "devkit-check.js", place((SRC / "plugins" / "devkit-check.js").read_text(encoding="utf-8")))
-    for f in ("kit.py", "mcp_server.py"):
+    for f in ("kit.py", "mcp_server.py", "graphview.py", "probe_qt.py", "probe_h5.py", "probe_trace.py", "webui.py", "designlib.py"):
         save(kit / f, (SRC / "devkit" / f).read_text(encoding="utf-8"))
     save(kit / "config.json", json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
     if made_config:
@@ -225,6 +234,14 @@ def main():
     brief = (kit / "memory" / "BRIEF.md").as_posix()
     data["instructions"] = [i for i in data.get("instructions", []) if i not in (OLD_BRIEF, brief)] + [brief]
     data.setdefault("default_agent", "dev")
+    rules = data.setdefault("permissions", [])
+    if isinstance(rules, list):     # агент не ставит программы сам
+        for pattern in ("pip install *", "pip3 install *", "* -m pip install *", "* -m pip download *", "uv *", "winget *",
+                        "choco *", "scoop *", "conda install *", "conda create *", "poetry add *", "poetry install *",
+                        "poetry env use *", "npm install *", "msiexec *", "Install-Package *", "Install-Module *"):
+            rule = {"action": "shell", "resource": pattern, "effect": "deny"}
+            if rule not in rules:
+                rules.append(rule)
     save(oc, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     # личный набор не должен попасть в общий репозиторий: исключаем локально, без правки .gitignore
@@ -251,6 +268,13 @@ def main():
           "В проекте уже была своя папка .opencode, поэтому агенты и настройки добавлены в неё, остальное вынесено.")
     if not made_config:
         print("Ваш .opencode/opencode.json дополнен, копия в %s. Если он в git, не коммитьте локальные пути." % (kit / "history"))
+    print("\nПроверка настройки:", flush=True)
+    subprocess.run([cfg["python"], str(kit / "kit.py"), "doctor"], cwd=str(project), stdin=subprocess.DEVNULL)
+    opener = base / ("memory.cmd" if os.name == "nt" else "memory.sh")
+    command = '"%s" "%s"' % (cfg["python"], kit / "webui.py")
+    lines = ['@echo off', 'chcp 65001 >nul', command] if os.name == "nt" else ['#!/bin/sh', command]
+    opener.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\nЧто помнит агент (веб-приложение): запустите %s" % opener)
     print("Откройте проект в OpenCode и напишите /start")
 
 

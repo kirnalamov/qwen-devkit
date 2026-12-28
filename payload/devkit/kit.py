@@ -7,6 +7,7 @@
 import ast
 import datetime
 import difflib
+import html
 import importlib.util
 import inspect
 import json
@@ -99,7 +100,8 @@ def call(name, args=None):
 # ---------------------------------------------------------------- утилиты
 
 def config():
-    base = {"python": "", "venv": "", "packages": [], "templates": "", "packages_on_path": False}
+    base = {"python": "", "venv": "", "packages": [], "templates": "", "packages_on_path": False,
+            "llm_url": "", "llm_model": "", "tests": "auto"}
     if CONFIG.exists():
         base.update(json.loads(CONFIG.read_text(encoding="utf-8")))
     return base
@@ -540,6 +542,12 @@ def symbol(name: str):
                 defs.append("%s:%d  %s" % (rel(path), node.lineno, signature(node, text)))
         uses += ["%s:%d  %s" % (rel(path), no, line.strip()[:140]) for no, line in enumerate(text.splitlines(), 1)
                  if no not in own and rx.search(line)]
+    for base, dirs, files in _walk():
+        for f in files:
+            if f.endswith((".cpp", ".cc", ".cxx", ".c", ".h", ".hpp")):
+                path = Path(base) / f
+                uses += ["%s:%d  %s" % (rel(path), no, line.strip()[:140])
+                         for no, line in enumerate(read(path).splitlines(), 1) if rx.search(line)]
     if not defs and not uses:
         return "%s в проекте не найден. Может быть в библиотеке: lib_api." % name
     more = "\n... и ещё %d" % (len(uses) - 50) if len(uses) > 50 else ""
@@ -567,24 +575,190 @@ def graph_state():
     cmd = graphify_cmd()
     if not graph.exists():
         return "графа нет, программа graphify %s" % ("установлена (можно построить: graph action=update)" if cmd else
-                                                      "не найдена; использовать symbol, outline, lib_api")
+                                                      "не найдена (graph action=update построит простой встроенный граф)")
     built = graph.stat().st_mtime
     stale = sum(1 for p in py_files() if p.stat().st_mtime > built + 1)
-    return "граф есть, изменённых после сборки файлов: %d; программа graphify %s" % (
-        stale, "доступна" if cmd else "НЕ найдена (читать %s)" % (graph_dir() / "GRAPH_REPORT.md"))
+    return "граф есть, %s; изменённых после сборки файлов: %d; программа graphify %s" % (
+        graph_origin(), stale, "доступна" if cmd else "не найдена (обновление встроенными средствами)")
+
+
+def graph_commit():
+    """Коммит, по которому построен граф: своя отметка, иначе поле самого graphify."""
+    folder = graph_dir()
+    for name in ("devkit_meta.json", "graph.json"):
+        try:
+            value = json.loads((folder / name).read_text(encoding="utf-8")).get("built_at_commit")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if value:
+            return str(value)
+    return ""
+
+
+def graph_origin():
+    built, head = graph_commit(), git("rev-parse", "HEAD")
+    if not built:
+        return "коммит сборки неизвестен"
+    if built == head:
+        return "построен по текущему коммиту %s" % built[:8]
+    behind = git("rev-list", "--count", "%s..HEAD" % built)
+    return "построен по коммиту %s, а HEAD %s%s: нужен graph action=update" % (
+        built[:8], head[:8], " (новых коммитов: %s)" % behind if behind not in ("", "0") else "")
+
+
+_GRAPH_LOCK = threading.Lock()
+CPP = (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp")
+
+
+def builtin_graph():
+    """Простой граф без graphify: файлы, классы, функции, импорты, include и вызовы по однозначным именам."""
+    nodes, links, modules, defs, pending = [], [], {}, {}, []
+    files = py_files()
+    cpp = [Path(b) / f for b, _, names in _walk() for f in sorted(names) if f.endswith(CPP)][:3000]
+
+    def node(key, label, path, line=1):
+        nodes.append({"id": key, "label": label, "source_file": rel(path), "source_location": "L%d" % line})
+
+    def link(a, b, relation):
+        links.append({"source": a, "target": b, "relation": relation})
+
+    for p in files + cpp:
+        node(rel(p), p.name, p)
+    for p in files:
+        parts = rel(p).rsplit(".", 1)[0].split("/")
+        parts = parts[:-1] if parts[-1] == "__init__" else parts
+        for start in (0, 1) if parts[:1] == ["src"] else (0,):
+            modules[".".join(parts[start:])] = rel(p)
+    for p in files:
+        _, tree = parsed(p)
+        if tree is None:
+            continue
+        name = rel(p)
+        package = name.split("/")[:-1]
+        for n in ast.walk(tree):
+            wanted = []
+            if isinstance(n, ast.Import):
+                wanted = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom):
+                head = package[:len(package) - n.level + 1] if n.level else []
+                base = ".".join(head + ([n.module] if n.module else []))
+                wanted = [("%s.%s" % (base, a.name)).strip(".") for a in n.names] + [base]
+            for target in wanted:
+                if target in modules and modules[target] != name:
+                    link(name, modules[target], "imports")
+                    if isinstance(n, ast.Import):
+                        continue
+                    break
+        for top in tree.body:
+            if not isinstance(top, FUNCS + (ast.ClassDef,)):
+                continue
+            items = [(top, top.name)]
+            if isinstance(top, ast.ClassDef):
+                items += [(s, "%s.%s" % (top.name, s.name)) for s in top.body if isinstance(s, FUNCS)]
+            for item, label in items:
+                key = "%s::%s" % (name, label)
+                node(key, label, p, item.lineno)
+                link(name, key, "contains")
+                defs.setdefault(item.name, set()).add(key)
+                if not isinstance(item, ast.ClassDef):
+                    pending += [(key, dotted(c.func).split(".")[-1]) for c in ast.walk(item)
+                                if isinstance(c, ast.Call) and dotted(c.func)]
+    links += [{"source": a, "target": next(iter(defs[b])), "relation": "calls"}
+              for a, b in dict.fromkeys(pending) if len(defs.get(b, ())) == 1 and a not in defs[b]]
+    by_name = {}
+    for p in cpp:
+        by_name.setdefault(p.name, []).append(rel(p))
+    for p in cpp:
+        for inc in re.findall(r'(?m)^\s*#\s*include\s*"([^"]+)"', read(p)):
+            hit = by_name.get(inc.rsplit("/", 1)[-1], [])
+            if len(hit) == 1 and hit[0] != rel(p):
+                link(rel(p), hit[0], "imports")
+    unique = {(l["source"], l["target"], l["relation"]): l for l in links}
+    write(GRAPH / "graph.json", json.dumps({"nodes": nodes, "links": list(unique.values()),
+                                            "built_at_commit": git("rev-parse", "HEAD")}, ensure_ascii=False))
+    return "Построен встроенный граф (graphify не установлен): узлов %d, связей %d" % (len(nodes), len(unique))
+
+
+def graph_view():
+    source = graph_dir() / "graph.json"
+    if not source.exists():
+        raise KitError("графа ещё нет, вызови graph action=update")
+    import graphview
+    target = GRAPH / "viewer.html"
+    commit = graph_commit()
+    files, symbols = graphview.build(source, target, PROJECT.name,
+                                     "коммит %s · файлов %d · символов %d" % (commit[:8] or "?", files_in(source), nodes_in(source)))
+    return "Красивый граф (открыть в браузере, интернет не нужен): %s\nФайлов %d, символов %d" % (target, files, symbols)
+
+
+def nodes_in(source):
+    return len(json.loads(source.read_text(encoding="utf-8")).get("nodes", []))
+
+
+def files_in(source):
+    return len({n.get("source_file") for n in json.loads(source.read_text(encoding="utf-8")).get("nodes", [])
+                if n.get("source_file")})
+
+
+def graph_update(force=False):
+    cmd = graphify_cmd()
+    with _GRAPH_LOCK:
+        head = git("rev-parse", "HEAD")
+        if not cmd:
+            out = builtin_graph()
+            write(GRAPH / "devkit_meta.json", json.dumps({"built_at_commit": head}) + "\n")
+            return out + "\n" + graph_view()
+        code, out = run(cmd + ["update", "."] + (["--force"] if force else []), 280, env={"GRAPHIFY_OUT": str(GRAPH)})
+        if code != 0:
+            raise KitError("graphify завершился с кодом %s:\n%s" % (code, clip(out, 2000)))
+        # отметку ставим, только если граф действительно переписан или код не терялся
+        if "Refusing to overwrite" in out:
+            raise KitError("новый граф меньше прежнего (удаляли код?), старый сохранён. Если так и должно быть: "
+                           "graph action=update text=force\n" + clip(out, 800))
+        write(GRAPH / "devkit_meta.json", json.dumps({"built_at_commit": head, "built": datetime.datetime.now()
+                                                      .isoformat(timespec="seconds")}) + "\n")
+        return clip(out, 2000) + "\n" + graph_view()
+
+
+def graph_refresh():
+    """При запуске: если после сборки появились коммиты, обновить граф (локально, без LLM)."""
+    built = graph_commit()
+    if built and (GRAPH / "graph.json").exists() and built != git("rev-parse", "HEAD"):
+        graph_update()
+        return True
+    return False
+
+
+def graph_label():
+    cfg, cmd = config(), graphify_cmd()
+    if not cfg.get("llm_url") or not cfg.get("llm_model"):
+        raise KitError("не задан эндпоинт чата. Спроси адрес и модель и вызови setup key=llm_url, затем setup key=llm_model")
+    env = {"GRAPHIFY_OUT": str(GRAPH), "OPENAI_BASE_URL": cfg["llm_url"], "OPENAI_MODEL": cfg["llm_model"],
+           "GRAPHIFY_OPENAI_MODEL": cfg["llm_model"], "OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY") or "local"}
+    with _GRAPH_LOCK:
+        code, out = run(cmd + ["label", ".", "--backend=openai", "--max-concurrency=1", "--batch-size=40"], 560, env=env)
+    if code != 0:
+        raise KitError("graphify label завершился с кодом %s:\n%s" % (code, clip(out, 2000)))
+    return clip(out, 3000) + "\n" + graph_view()
 
 
 @tool("Граф знаний graphify: проверить наличие, спросить, обновить.",
-      action="status, query, explain, path или update (update строит граф кода локально, без LLM и сети)",
+      action="status, query, explain, path, update (строит граф локально, без LLM), view (красивый HTML) или "
+             "label (названия групп через эндпоинт чата из настроек)",
       text="вопрос для query, имя узла для explain, первый узел для path", target="второй узел для path")
 def graph(action: str = "status", text: str = "", target: str = ""):
     if action == "status":
         return graph_state()
+    if action == "view":
+        return graph_view()
+    if action == "update":
+        return graph_update(force=text == "force")
     cmd = graphify_cmd()
     if not cmd:
-        raise KitError("graphify не установлен. Продолжай с symbol, outline и lib_api.")
-    if action == "update":
-        code, out = run(cmd + ["update", "."], 280, env={"GRAPHIFY_OUT": str(GRAPH)})
+        raise KitError("graphify не установлен, сам его не ставь. Есть graph action=update и view (встроенный граф), "
+                       "для вопросов по коду symbol, outline и lib_api.")
+    if action == "label":
+        return graph_label()
     elif action in ("query", "explain", "path"):
         if not (graph_dir() / "graph.json").exists():
             raise KitError("графа ещё нет. Спроси пользователя и вызови action=update.")
@@ -593,7 +767,7 @@ def graph(action: str = "status", text: str = "", target: str = ""):
         code, out = run(cmd + [action, text] + ([target] if action == "path" else []), 60,
                         env={"GRAPHIFY_OUT": str(graph_dir())})
     else:
-        raise KitError("action: status, query, explain, path, update")
+        raise KitError("action: status, query, explain, path, update, view, label")
     if code != 0:
         raise KitError("graphify завершился с кодом %s:\n%s" % (code, clip(out, 2000)))
     return clip(out, 8000)
@@ -726,6 +900,12 @@ def test_cmd(target="", quick=False):
     return [py, "-m", "unittest", "discover", "-s", start] + (["-t", "."] if (PROJECT / start / "__init__.py").exists() else [])
 
 
+def manual_guard():
+    if config()["tests"] == "manual":
+        raise KitError("тесты запускает пользователь сам. Не запускай их в обход и не повторяй вызов; дай ему команду: "
+                       "%s. Если он просит запускать тебя: setup key=tests value=auto" % " ".join(test_cmd()))
+
+
 def bad_target(target):
     return any(t.startswith("-") for t in target.split())
 
@@ -733,6 +913,7 @@ def bad_target(target):
 @tool("Запускает тесты в venv проекта (pytest, иначе unittest), окна Qt не показываются.",
       target="файл или файл::тест; пусто = все тесты", timeout="секунд, по умолчанию 300")
 def run_tests(target: str = "", timeout: int = 300):
+    manual_guard()
     if bad_target(target):
         raise KitError("ключи командной строки в target запрещены, только пути к тестам")
     cmd = test_cmd(target)
@@ -807,6 +988,7 @@ def mutants(text):
       path="проверяемый файл с кодом", tests="файл тестов; пусто = все тесты",
       limit="сколько поломок, по умолчанию 10", budget="общий лимит секунд, по умолчанию 90")
 def test_strength(path: str, tests: str = "", limit: int = 10, budget: int = 90):
+    manual_guard()
     if bad_target(tests):
         raise KitError("ключи командной строки в tests запрещены")
     source = inside(path)
@@ -896,6 +1078,267 @@ def test_strength(path: str, tests: str = "", limit: int = 10, budget: int = 90)
     return text
 
 
+# ---------------------------------------------------------------- устройство сборки
+
+BUILD_RULES = {
+    "CMakeLists.txt": (r"(?im)^\s*(project|add_library|add_executable|find_package|add_subdirectory|option|pybind11_add_module)\s*\(([^)]*)\)", None),
+    ".cmake": (r"(?im)^\s*(find_package|option)\s*\(([^)]*)\)", None),
+    ".vcxproj": (r"<(ConfigurationType|PlatformToolset|LanguageStandard)>([^<]+)<|<ProjectConfiguration Include=\"([^\"]+)\"", None),
+    ".sln": (r'(?m)^Project\("[^"]+"\) = "([^"]+)", "([^"]+)"', None),
+    "setup.py": (r"(Extension|Pybind11Extension|setup)\(\s*([\"'][^\"']+[\"'])?", None),
+    "pyproject.toml": (r"(?m)^\s*(build-backend|requires)\s*=\s*(.+)$", None),
+    ".spec": (r"(?m)\b(Analysis|EXE|COLLECT|BUNDLE)\(([^\n]*)", None),
+}
+BUILD_OTHER = ("CMakePresets.json", "build.bat", "build.cmd", "build.ps1", "build.sh", "Makefile", "Dockerfile",
+               ".gitlab-ci.yml", "Jenkinsfile", "conanfile.txt", "conanfile.py", "vcpkg.json")
+
+
+def build_lines():
+    out = []
+    for base, _, files in _walk():
+        for f in sorted(files):
+            key = f if f in BUILD_RULES else Path(f).suffix
+            path = Path(base) / f
+            if key in BUILD_RULES:
+                found = []
+                for m in re.finditer(BUILD_RULES[key][0], read(path)):
+                    found.append(" ".join(" ".join(g.split()) for g in m.groups() if g)[:120])
+                out.append("- %s: %s" % (rel(path), "; ".join(dict.fromkeys(found)) or "без распознанных целей"))
+            elif f in BUILD_OTHER or (f.endswith((".yml", ".yaml")) and "workflows" in base):
+                out.append("- %s (прочитать целиком)" % rel(path))
+    return out[:60]
+
+
+@tool("Как устроена сборка, по файлам проекта: CMake, sln/vcxproj, setup.py, pyproject, PyInstaller, скрипты и CI. "
+      "Вызвать ДО сборки и изменения сборочных файлов; названные файлы затем прочитать.")
+def build_info():
+    lines = build_lines()
+    if not lines:
+        return "Сборочных файлов не найдено."
+    return "\n".join(["Найдено по коду (это разбор текста, условия и переменные не вычисляются):"] + lines)
+
+
+# ---------------------------------------------------------------- первая настройка и отчёт
+
+def has_module(name):
+    return run([venv_python(), "-c", "import importlib.util,sys;sys.exit(importlib.util.find_spec(%r) is None)" % name], 20)[0] == 0
+
+
+@tool("Проверка настройки: что готово, чего не хватает и что сделать. Вызывать при первом знакомстве и при странных ошибках.")
+def doctor():
+    cfg, rows = config(), []
+
+    def row(ok, what, fix=""):
+        rows.append("%s %s%s" % ("[есть]" if ok else "[нет] ", what, "" if ok or not fix else " -> " + fix))
+
+    row(bool(shutil.which("git")) and bool(git("rev-parse", "--git-dir")), "git-репозиторий", "без него нет истории и отметки коммита")
+    row(Path(venv_python(cfg)).exists(), "python проекта: " + venv_python(cfg), "setup key=venv")
+    row(has_module("pytest"), "pytest", "иначе unittest")
+    row(any(has_module(m) for m in ("PyQt6", "PySide6", "PyQt5", "PySide2")), "PyQt или PySide (для app_probe)")
+    row(has_module("h5py"), "h5py (для h5_tree)", "ставит только пользователь из разрешённого ПО")
+    row(bool(graphify_cmd()), "graphify", "не обязателен: есть встроенный граф")
+    row(bool(find_cmake()), "cmake (для C++)", "компонент CMake в установщике Visual Studio")
+    if cfg.get("llm_url"):
+        import urllib.request
+        try:
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(cfg["llm_url"].rstrip("/") + "/models", timeout=5)
+            row(True, "эндпоинт чата отвечает: " + cfg["llm_url"])
+        except Exception as e:
+            row(False, "эндпоинт чата %s (%s)" % (cfg["llm_url"], e), "проверь адрес и что сервер запущен")
+    else:
+        row(False, "эндпоинт чата для названий групп", "setup key=llm_url и key=llm_model")
+    row(bool(cfg["templates"]) and templates_dir().is_dir(), "папка шаблонов", "setup key=templates")
+    return "\n".join(rows)
+
+
+def report_sections():
+    cfg = config()
+
+    def text_of(path):
+        return path.read_text(encoding="utf-8", errors="replace").strip() if path.exists() else ""
+
+    learned = []
+    for role in ROLES:
+        try:
+            learned += ["%s: %s" % (role, r[2:]) for r in load_rules(role)[2]]
+        except KitError:
+            pass
+    templates = []
+    if cfg["templates"] and templates_dir().is_dir():
+        templates = [(f.relative_to(templates_dir()).as_posix(), read(f)) for f in sorted(templates_dir().glob("**/*.md"))]
+    changes = sorted((f.name for f in HISTORY.glob("*") if f.is_file()), reverse=True)[:30] if HISTORY.is_dir() else []
+    return [("Текущая задача", text_of(MEMORY / "TASK.md")),
+            ("Оглавление и темы", [(n + ".md", read(p)) for n, p in note_files().items()]),
+            ("Разрозненные заметки", text_of(MEMORY / "NOTES.md")),
+            ("Выученные правила", "\n".join(learned)),
+            ("Шаблоны", templates),
+            ("Граф", graph_state()),
+            ("Сборка", "\n".join(build_lines())),
+            ("Настройки", "\n".join("%s: %s" % (k, v) for k, v in cfg.items())),
+            ("Свои инструменты", "\n".join(sorted(f.name for f in CUSTOM.glob("*.py"))) if CUSTOM.is_dir() else ""),
+            ("Последние копии перед изменениями", "\n".join(changes))]
+
+
+@tool("Страница для человека: что агент помнит (задача, заметки, правила, шаблоны, граф, сборка, настройки). "
+      "Вызывать, когда пользователь просит показать память.")
+def memory_report():
+    md, parts = ["# Что помнит агент: %s" % PROJECT.name], []
+    for title, body in report_sections():
+        md += ["", "## " + title, ""]
+        if isinstance(body, list):
+            md += ["### %s\n\n%s\n" % (n, t.strip()) for n, t in body] or ["пусто"]
+            inner = "".join("<details><summary>%s</summary><pre>%s</pre></details>" % (html.escape(n), html.escape(t))
+                            for n, t in body) or "<p class=e>пусто</p>"
+        else:
+            md.append(body or "пусто")
+            inner = "<pre>%s</pre>" % html.escape(body) if body else "<p class=e>пусто</p>"
+        parts.append("<h2>%s</h2>%s" % (html.escape(title), inner))
+    write(MEMORY / "MEMORY.md", "\n".join(md) + "\n")
+    page = MEMORY / "memory.html"
+    write(page, """<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Что помнит агент</title><style>
+body{max-width:900px;margin:30px auto;padding:0 16px;font:15px/1.5 system-ui,Segoe UI,sans-serif;background:#f6f7f9;color:#1c2130}
+h1{font-size:24px}h2{font-size:17px;margin-top:28px}pre,details{background:#fff;border:1px solid #dde1ea;border-radius:8px;padding:10px 14px}
+pre{white-space:pre-wrap;word-break:break-word}details{margin:6px 0}summary{cursor:pointer}.e{color:#8a91a3}
+@media(prefers-color-scheme:dark){body{background:#12151d;color:#e4e7ef}pre,details{background:#1a1f2b;border-color:#2c3446}}
+</style></head><body><h1>Что помнит агент: %s</h1><p class=e>Обновлено %s. Править: %s</p>%s</body></html>""" % (
+        html.escape(PROJECT.name), datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), html.escape(str(MEMORY)), "".join(parts)))
+    return "Открой в браузере: %s\nТо же текстом: %s" % (page, MEMORY / "MEMORY.md")
+
+
+# ---------------------------------------------------------------- проверка приложения
+
+def probe(script, args, timeout, env=None):
+    code, out = run([venv_python(), str(HERE / script)] + args, timeout, env=env or test_env())
+    if code is None:
+        raise KitError("не уложилось в %d с (модальное окно или бесконечный цикл?)\n%s" % (timeout, clip(out, 2000)))
+    if code != 0:
+        raise KitError("проба завершилась с кодом %s:\n%s" % (code, clip(out, 4000)))
+    return clip(out, 9000)
+
+
+@tool("Проверка Qt-приложения без показа окна: открывает окно, выполняет действия, показывает дерево элементов и какие "
+      "файлы появились в нужной папке. Выполняет код проекта.",
+      window="модуль:класс или функция, возвращающая окно без аргументов, например app.ui.main:MainWindow",
+      actions="через ;  click имя | set имя=значение | wait миллисекунды. имя это objectName или текст кнопки",
+      watch="папка, где приложение должно создать файлы", screenshot="true: сохранить снимок окна")
+def app_probe(window: str, actions: str = "", watch: str = "", screenshot: bool = False):
+    if not re.match(r"^[\w.]+:\w+$", window):
+        raise KitError("window: модуль:имя")
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    spec = {"window": window, "actions": actions, "watch": str((PROJECT / watch).resolve()) if watch else "",
+            "screenshot": str(SCRATCH / "window.png") if screenshot else ""}
+    return probe("probe_qt.py", [json.dumps(spec)], 120)
+
+
+@tool("Что лежит в HDF5-файле: группы, датасеты, формы, типы, атрибуты. Нужен h5py в venv.",
+      path="файл .h5, полный путь или от корня проекта", start="с какой группы начать, по умолчанию /")
+def h5_tree(path: str, start: str = "/"):
+    full = (PROJECT / path).resolve()
+    if not full.is_file():
+        raise KitError("нет файла %s" % full)
+    return probe("probe_h5.py", [str(full), start], 60)
+
+
+@tool("Трассировщик: запускает скрипт проекта и показывает, кто кого вызывал, сколько раз и сколько времени, включая "
+      "вызовы в C++-модули (внутрь C++ не заглядывает). Выполняет код проекта.",
+      script="путь к .py от корня проекта", args="аргументы через пробел", timeout="секунд, по умолчанию 120")
+def trace_calls(script: str, args: str = "", timeout: int = 120):
+    return probe("probe_trace.py", [str(PROJECT), str(inside(script))] + args.split(), max(5, min(timeout, 580)))
+
+
+# ---------------------------------------------------------------- C++
+
+def find_cmake():
+    found = shutil.which("cmake")
+    if found or not WIN:
+        return found
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    if vswhere.exists():
+        code, out = run([vswhere, "-latest", "-products", "*", "-find",
+                         "Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"], 30)
+        if code == 0 and out.strip():
+            return out.strip().splitlines()[0]
+    return None
+
+
+@tool("Сборка C++-библиотеки через CMake (на Windows компилятор из Visual Studio). Папка сборки в кеше, не в проекте. "
+      "CMake выполняет код из CMakeLists: вызывать по просьбе пользователя.",
+      source="папка с CMakeLists.txt от корня проекта", arch="x64, Win32 или ARM64 (только Visual Studio)",
+      config_name="Release или Debug")
+def cpp_build(source: str = ".", arch: str = "x64", config_name: str = "Release"):
+    src = (PROJECT / source).resolve()
+    if src != PROJECT and PROJECT not in src.parents:
+        raise KitError("путь вне проекта")
+    if not (src / "CMakeLists.txt").is_file():
+        raise KitError("в %s нет CMakeLists.txt. Если есть только .sln/.vcxproj, скажи пользователю" % source)
+    if arch not in ("x64", "Win32", "ARM64") or config_name not in ("Release", "Debug"):
+        raise KitError("arch: x64, Win32, ARM64; config_name: Release, Debug")
+    cmake = find_cmake()
+    if not cmake:
+        raise KitError("cmake не найден: в установщике Visual Studio добавь компонент CMake")
+    build = SCRATCH / "build" / ("%s-%s-%s" % (src.name, arch, config_name))
+    cmd = [cmake, "-S", src, "-B", build] + (["-A", arch] if WIN else ["-DCMAKE_BUILD_TYPE=" + config_name])
+    code, out = run(cmd, 200)
+    if code == 0:
+        code, more = run([cmake, "--build", build, "--config", config_name, "--parallel"], 360)
+        out += more
+    errors = [l for l in out.splitlines() if re.search(r"\b(error|fatal error)\b|CMake Error", l, re.I)][:30]
+    if code != 0:
+        raise KitError("сборка не прошла (код %s)\n%s" % (code, "\n".join(errors) or clip(out, 4000)))
+    return "СОБРАНО %s %s в %s\n%s" % (arch, config_name, build, clip(out, 1500))
+
+
+# ---------------------------------------------------------------- дизайн
+
+DESIGN = HERE.parent / "design"
+
+
+def design_path(name, ext):
+    if not re.match(r"^[a-z][a-z0-9_-]{1,40}$", name):
+        raise KitError("name: латиница, цифры, - и _")
+    return DESIGN / (name + ext)
+
+
+@tool("Макеты окна для выбора пользователем: страница с вариантами рядом. Сначала прочитать навык ui-design, там формат. "
+      "Код проекта не трогает.", name="имя макета латиницей", spec="JSON: title, tokens, variants")
+def design_variants(name: str, spec: str):
+    import designlib
+    path = design_path(name, ".html")
+    try:
+        data = designlib.validate(json.loads(spec))
+        page = designlib.gallery(data)
+    except (ValueError, TypeError, AttributeError) as e:
+        raise KitError("спецификация не годится: %s" % e)
+    for target, text in ((path, page), (design_path(name, ".json"), json.dumps(data, ensure_ascii=False, indent=1))):
+        backup(target)
+        write(target, text)
+    notes_ = designlib.review(data)
+    return "Открой и выбери вариант: %s\n%s" % (path, "Замечания (исправь и вызови снова):\n- " + "\n- ".join(notes_)
+                                                 if notes_ else "Механических замечаний нет.")
+
+
+@tool("Заготовка Qt-кода и QSS по выбранному макету. Кладёт в кеш, в проект переносить отдельно.",
+      name="имя макета", variant="name выбранного варианта")
+def design_export(name: str, variant: str):
+    import designlib
+    source = design_path(name, ".json")
+    if not source.exists():
+        raise KitError("нет макета %s, сначала design_variants" % name)
+    data = json.loads(source.read_text(encoding="utf-8"))
+    chosen = [v for v in data["variants"] if str(v["name"]) == variant]
+    if not chosen:
+        raise KitError("нет варианта %r, есть: %s" % (variant, ", ".join(str(v["name"]) for v in data["variants"])))
+    used = " ".join(read(p) for p in py_files()[:400])
+    binding = next((b for b in ("PyQt6", "PySide6") if b in used), "PySide6")
+    target = DESIGN / (name.replace("-", "_") + "_ui_mockup.py")
+    write(target, designlib.to_qt(data, chosen[0], binding))
+    hint = ""
+    if re.search(r"\bPyQt5\b|\bPySide2\b", used):
+        hint = "\nПроект на Qt 5: поменяй импорт и перечисления вручную."
+    return "Заготовка: %s (%s). Открыть без проекта: перенеси в проект и вызови app_probe window=модуль:Mockup.%s" % (
+        target, binding, hint)
+
+
 # ---------------------------------------------------------------- шаблоны
 
 def templates_dir():
@@ -921,6 +1364,22 @@ def patterns(name: str = ""):
     if not hit:
         raise KitError("нет шаблона %r, вызови patterns без аргументов" % name)
     return clip(read(hit[0]), 12000)
+
+
+def snapshot_templates():
+    """Копия изменившихся шаблонов в history: спасает, если файл переписали в обход pattern_save."""
+    value = config()["templates"]
+    base = templates_dir() if value else None
+    if not base or not base.is_dir():
+        return
+    for f in base.glob("**/*.md"):
+        key = f.relative_to(base).as_posix().replace("/", "__")
+        store = HISTORY / "templates" / key
+        data = f.read_bytes()
+        old = sorted(store.glob("*.md")) if store.is_dir() else []
+        if not old or old[-1].read_bytes() != data:
+            store.mkdir(parents=True, exist_ok=True)
+            (store / (datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".md")).write_bytes(data)
 
 
 def project_names():
@@ -1068,6 +1527,60 @@ def remember(kind: str, text: str):
     return "записано, попадёт в сводку следующего чата"
 
 
+TOPICS = ("architecture (устройство и связи модулей), build (сборка и платформы), testing (как проверять), "
+          "libraries (свои библиотеки), operations (типовые операции), conventions (правила и стиль)")
+
+
+def note_files():
+    folder = MEMORY / "notes"
+    return {p.stem: p for p in sorted(folder.glob("*.md"))} if folder.is_dir() else {}
+
+
+def make_index():
+    """Главный файл: оглавление, собирается из первых строк файлов тем."""
+    rows = ["- [%s](notes/%s.md): %s" % (name, name, (read(path).splitlines() or [""])[0].lstrip("# "))
+            for name, path in note_files().items()]
+    if rows:
+        write(MEMORY / "INDEX.md", "# Оглавление заметок\n\n" + "\n".join(rows) + "\n")
+    return "\n".join(rows)
+
+
+@tool("Заметки по темам. Без аргумента оглавление, с темой её текст. Читать нужную тему ДО работы в этой области.",
+      topic="имя темы из оглавления")
+def notes(topic: str = ""):
+    if not topic:
+        return make_index() or "Тем ещё нет. Изучи проект и заведи их через note_save: %s." % TOPICS
+    path = note_files().get(topic)
+    if not path:
+        raise KitError("нет темы %r, вызови notes без аргументов" % topic)
+    return clip(read(path), 12000)
+
+
+@tool("Записывает в файл темы то, что узнал о проекте: проверенное по коду, с путями к файлам. Оглавление обновляется само. "
+      "По умолчанию дополняет.",
+      topic="латиницей, например build или libraries", summary="одна строка для оглавления: что внутри и когда читать",
+      text="markdown с заголовками по смыслу", replace="true: переписать тему целиком (копия прежней остаётся)")
+def note_save(topic: str, summary: str, text: str, replace: bool = False):
+    if not re.match(r"^[a-z][a-z0-9_-]{1,40}$", topic):
+        raise KitError("topic: латиница, цифры, - и _")
+    summary, text = " ".join(summary.split()), text.strip()
+    if not summary or not text:
+        raise KitError("нужны summary и text")
+    path = MEMORY / "notes" / (topic + ".md")
+    old = read(path) if path.exists() else ""
+    body = old.split("\n", 1)[-1].strip() if old and not replace else ""
+    if body and text in body:
+        return "это уже записано"
+    result = "# %s\n\n%s\n" % (summary, (body + "\n\n" + text).strip())
+    if len(result) > 12000:
+        raise KitError("тема стала слишком большой: раздели по смыслу на несколько (replace=true)")
+    backup(path)
+    write(path, result)
+    make_index()
+    make_brief()
+    return "записано в %s" % path
+
+
 def imports_summary(files):
     own = {p.stem for p in files} | {p.parent.name for p in files}
     std = set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names)
@@ -1114,6 +1627,12 @@ def _make_brief():
            "- Qt: %s" % (", ".join("%s (%d файлов)" % x for x in qt.most_common()) or "не найден"),
            "- Файлов .ui: %d" % sum(1 for b, d, f in _walk() for n in f if n.endswith(".ui")),
            "- graphify: " + graph_state(),
+           "- ЗАПРЕЩЕНО устанавливать и скачивать программы, Python и пакеты (pip, uv, winget, choco, conda, poetry add). "
+           "Если чего-то не хватает, назови это пользователю: он ставит сам из разрешённого ПО.",
+           "- Тесты: " + ("запускает только пользователь, самому не запускать" if cfg["tests"] == "manual" else "можно запускать"),
+           "- Подключённые MCP-серверы: " + (", ".join(mcp_servers()) or "нет") +
+           ". Если для проверки подходящего инструмента нет (app_probe, h5_tree, trace_calls, cpp_build не хватает), "
+           "напиши свой через tool_new под это приложение.",
            "- Точки входа: " + (", ".join(entries[:8]) or "не найдены"),
            "- Настройки: " + (", ".join(n for n in ("pyproject.toml", "poetry.lock", "setup.cfg", "pytest.ini", "tox.ini",
                                                     "mypy.ini", "ruff.toml", ".pre-commit-config.yaml", "README.md",
@@ -1129,19 +1648,38 @@ def _make_brief():
         out += ["", "## Git", "- Ветка: %s, незакоммиченных файлов: %d" % (branch or "(без ветки)", len(dirty))]
         out += ["- изменён: " + d for d in dirty[:8]] + stats[1:] + ["- пример: " + e for e in examples[:4]]
     if cfg["templates"]:
-        out += ["", "## Шаблоны (инструмент patterns)", clip(patterns(), 1200)]
+        listing = patterns()
+        out += ["", "## Шаблоны (инструмент patterns)",
+                "Уже накоплены: сначала читать, только дополнять через pattern_save, файлы напрямую не переписывать.",
+                clip(listing, 4000)]
     if PLUGIN_ERRORS:
         out += ["", "## Сломанные свои инструменты", *["- %s: %s" % x for x in PLUGIN_ERRORS.items()]]
+    out += ["", "## Заметки по темам (инструмент notes)",
+            make_index() or "Ещё не разложены. Когда разберёшься в части проекта, запиши через note_save: %s." % TOPICS]
     for title, name, limit in (("Текущая задача", "TASK.md", 2000), ("Заметки", "NOTES.md", 2500)):
         path = MEMORY / name
         if path.exists():
-            out += ["", "## " + title, path.read_text(encoding="utf-8")[-limit:].strip()]
+            full = path.read_text(encoding="utf-8")
+            out += ["", "## " + title, full[-limit:].strip()]
+            if len(full) > limit:
+                out.append("(показан только конец, полностью: %s)" % path)
     text = "\n".join(out) + "\n"
     path = MEMORY / "BRIEF.md"
     old = path.read_text(encoding="utf-8") if path.exists() else ""
     if old.split("\n", 1)[-1] != text.split("\n", 1)[-1]:      # OpenCode заново шлёт изменённый файл модели
         write(path, text)
     return text
+
+
+def mcp_servers():
+    names = []
+    for path in (Path.home() / ".config/opencode/opencode.json", PROJECT / ".opencode/opencode.json", PROJECT / "opencode.json"):
+        try:
+            mcp = json.loads(path.read_text(encoding="utf-8-sig")).get("mcp", {})
+            names += [n for n in mcp.get("servers", mcp) if n not in names]
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return names
 
 
 def _walk():
@@ -1156,7 +1694,7 @@ def brief():
 
 
 @tool("Меняет настройку путей. Вызывать только по словам пользователя.",
-      key="python, venv, packages (несколько через ;), templates или packages_on_path", value="путь или true/false")
+      key="python, venv, packages (несколько через ;), templates, packages_on_path, llm_url, llm_model или tests (auto/manual)", value="путь или true/false")
 def setup(key: str, value: str):
     cfg, value = config(), value.strip().strip('"')
     if key == "packages_on_path":
@@ -1175,8 +1713,16 @@ def setup(key: str, value: str):
         if key == "templates" and path.is_file():
             raise KitError("templates должно быть папкой")
         cfg[key] = value
+    elif key == "tests":
+        if value not in ("auto", "manual"):
+            raise KitError("tests: auto или manual")
+        cfg[key] = value
+    elif key in ("llm_url", "llm_model"):
+        if key == "llm_url" and not re.match(r"^https?://\S+$", value):
+            raise KitError("llm_url должен начинаться с http:// или https://, обычно заканчивается на /v1")
+        cfg[key] = value
     else:
-        raise KitError("key: python, venv, packages, templates, packages_on_path")
+        raise KitError("key: python, venv, packages, templates, packages_on_path, llm_url, llm_model, tests")
     write(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
     make_brief()
     return "%s = %s" % (key, cfg[key])
