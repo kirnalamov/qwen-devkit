@@ -286,6 +286,15 @@ class KitTest(unittest.TestCase):
         self.good("rule_remove", role="tester", number=1)
         self.assertIn("пока нет", self.good("rules", role="tester"))
 
+    def test_init_command_and_saved_state(self):
+        self.assertTrue((self.app / ".opencode/commands/init.md").is_file())
+        self.assertTrue((self.app / ".opencode/commands/start.md").is_file())
+        self.good("note_save", topic="build", summary="Сборка проекта", text="Запуск через pytest.")
+        b = self.good("brief")
+        self.assertIn("## Что уже сохранено", b)
+        self.assertIn("1 (build)", b)
+        self.assertIn("уже есть сохранённые данные", b)
+
     def test_new_tool_without_breaking_old(self):
         self.good("tool_new", name="hello", code=PLUGIN)
         self.assertIn("notifications/tools/list_changed", [n.get("method") for n in self.c.notes])

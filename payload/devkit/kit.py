@@ -1606,6 +1606,40 @@ def make_brief():
         return _make_brief()
 
 
+def saved_state():
+    """Короткая сводка о том, что уже сохранено по проекту."""
+    task_path = MEMORY / "TASK.md"
+    task_line = ""
+    if task_path.exists():
+        for ln in read(task_path).splitlines():
+            if ln.strip():
+                task_line = ln.strip()[:80]
+                break
+    topics = sorted(note_files().keys())
+    notes_path = MEMORY / "NOTES.md"
+    fact_count = sum(1 for ln in read(notes_path).splitlines() if ln.lstrip().startswith("- ")) if notes_path.exists() else 0
+    rule_counts = {}
+    for role in ROLES:
+        try:
+            rule_counts[role] = len(load_rules(role)[2])
+        except KitError:
+            rule_counts[role] = 0
+    has_saved = bool(task_line or topics or fact_count or any(rule_counts.values()))
+    return [
+        "- Статус: %s" % (
+            "по проекту уже есть сохранённые данные (для продолжения хватит /start)"
+            if has_saved else
+            "похоже на первый запуск: задача, заметки и правила ещё не сохранены (запустите /init)"
+        ),
+        "- Текущая задача (TASK.md): %s" % (task_line if task_line else "нет"),
+        "- Темы заметок (notes/): %s" % ("%d (%s)" % (len(topics), ", ".join(topics)) if topics else "нет"),
+        "- Разрозненные заметки (NOTES.md): %s" % ("%d" % fact_count if fact_count else "нет"),
+        "- Выученные правила: dev=%d, tester=%d, reviewer=%d" % (
+            rule_counts["dev"], rule_counts["tester"], rule_counts["reviewer"]
+        ),
+    ]
+
+
 def _make_brief():
     cfg, files = config(), py_files()
     texts = [(p, parsed(p)[0]) for p in files]
@@ -1637,6 +1671,7 @@ def _make_brief():
            "- Настройки: " + (", ".join(n for n in ("pyproject.toml", "poetry.lock", "setup.cfg", "pytest.ini", "tox.ini",
                                                     "mypy.ini", "ruff.toml", ".pre-commit-config.yaml", "README.md",
                                                     "CONTRIBUTING.md") if (PROJECT / n).exists()) or "нет"),
+           "", "## Что уже сохранено", *saved_state(),
            "", "## Где код", *["- %s: %d" % x for x in tree.most_common(14)],
            "", "## Внешние модули (файлов, где найден)", *["- %s: %d, %s" % x for x in imports_summary(files)]]
     if private:
