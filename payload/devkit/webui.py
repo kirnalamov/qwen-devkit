@@ -29,7 +29,7 @@ button,.btn{font:inherit;background:#3b56c4;color:#fff;border:0;border-radius:6p
 </style>"""
 
 TABS = [("task", "Текущая задача"), ("notes", "Заметки"), ("rules", "Правила"), ("templates", "Шаблоны"),
-        ("graph", "Граф"), ("design", "Макеты"), ("build", "Сборка"), ("setup", "Настройка")]
+        ("graph", "Граф"), ("tasks", "Схемы задач"), ("design", "Макеты"), ("build", "Сборка"), ("setup", "Настройка")]
 
 
 def url(**query):
@@ -89,14 +89,22 @@ def body(tab, name):
         return links or "<p>Шаблонов пока нет.</p>"
     if tab == "graph":
         ready = (kit.GRAPH / "viewer.html").exists()
+        if kit.native_page():
+            ready_native = '<a class="btn" target="_blank" href="/native?key=%s">Граф graphify</a> ' % TOKEN
+        else:
+            ready_native = ""
         return "<pre>%s</pre><p>%s</p>%s" % (
             E(kit.graph_state()),
-            '<a class="btn" target="_blank" href="/graph?key=%s">Открыть граф</a>' % TOKEN if ready else "",
+            ready_native + ('<a class="btn" target="_blank" href="/graph?key=%s">Обзор по папкам</a>' % TOKEN if ready else ""),
             form("graph", "<button>Обновить граф</button>", tab=tab))
     if tab == "design":
         found = sorted(kit.DESIGN.glob("*.html")) if kit.DESIGN.is_dir() else []
         return "".join('<p><a target="_blank" href="/design?key=%s&name=%s">%s</a></p>' % (TOKEN, E(p.stem), E(p.stem))
                        for p in found) or "<p>Макетов пока нет: в OpenCode выполните /devkit:design.</p>"
+    if tab == "tasks":
+        found = sorted(kit.DIAGRAMS.glob("*.html")) if kit.DIAGRAMS.is_dir() else []
+        return "".join('<p><a target="_blank" href="/task?key=%s&name=%s">%s</a></p>' % (TOKEN, E(p.stem), E(p.stem))
+                       for p in found) or "<p>Схем пока нет: опишите задачу в OpenCode.</p>"
     if tab == "build":
         return "<pre>%s</pre>" % E(kit.build_info())
     return "<pre>%s</pre>" % E(kit.doctor())
@@ -142,10 +150,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, code, text):
+    def reply(self, code, text, kind="text/html"):
         data = text.encode("utf-8")
         self.send_response(code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -166,8 +174,19 @@ class Handler(BaseHTTPRequestHandler):
                 message = act(data)
             if not post and urllib.parse.urlparse(self.path).path == "/graph":
                 return self.reply(200, (kit.GRAPH / "viewer.html").read_text(encoding="utf-8"))
+            where = urllib.parse.urlparse(self.path).path
+            if not post and where == "/native" and kit.native_page():
+                text = kit.native_page().read_text(encoding="utf-8")
+                return self.reply(200, text.replace('src="vis-network.min.js"', 'src="/vis-network.min.js?key=%s"' % TOKEN))
+            if not post and where == "/vis-network.min.js":
+                return self.reply(200, (kit.HERE / "vis-network.min.js").read_text(encoding="utf-8"), "text/javascript")
             if not post and urllib.parse.urlparse(self.path).path == "/design":
                 return self.reply(200, kit.design_path(data.get("name", ""), ".html").read_text(encoding="utf-8"))
+            if not post and urllib.parse.urlparse(self.path).path == "/task":
+                wanted = data.get("name", "")
+                found = {p.stem: p for p in kit.DIAGRAMS.glob("*.html")} if kit.DIAGRAMS.is_dir() else {}
+                if wanted in found:
+                    return self.reply(200, found[wanted].read_text(encoding="utf-8"))
             self.reply(200, page(data.get("tab", "task"), data.get("name", ""), message))
         except (kit.KitError, OSError, ValueError) as e:
             self.reply(200, page(data.get("tab", "task"), data.get("name", ""), "Ошибка: %s" % e))

@@ -1,4 +1,5 @@
 """Трассировщик вызовов: кто кого вызывал, сколько раз и сколько времени, включая вызовы в C++-расширения."""
+import os
 import runpy
 import sys
 import time
@@ -7,6 +8,7 @@ from collections import defaultdict
 root, script, args = sys.argv[1].replace("\\", "/").lower(), sys.argv[2], sys.argv[3:]
 edges = defaultdict(lambda: [0, 0.0])
 stack = []
+focus, tree, errors = os.environ.get("DEVKIT_FOCUS", ""), [], []
 
 
 def ours(frame):
@@ -21,6 +23,10 @@ def label(frame):
 def profile(frame, event, arg):
     now = time.perf_counter()
     if event == "call" and ours(frame):
+        if len(tree) < 200:
+            names = [e[1][1] for e in stack] + [label(frame)]
+            if not focus or any(focus in n for n in names):
+                tree.append("  " * min(len(stack), 20) + label(frame))
         stack.append((frame, (label(frame.f_back) if frame.f_back else "-", label(frame)), now))
     elif event == "c_call" and ours(frame):
         module = getattr(arg, "__module__", None) or type(getattr(arg, "__self__", None)).__module__
@@ -43,6 +49,8 @@ except SystemExit:
     pass
 finally:
     sys.setprofile(None)
+    print("\n--- порядок вызовов%s (первые 200)" % (" вокруг " + focus if focus else ""))
+    print("\n".join(tree) or "ничего не вызывалось")
     print("\n--- вызовы (суммарное время, число раз): кто -> кого")
     for (a, b), (n, t) in sorted(edges.items(), key=lambda e: -e[1][1])[:60]:
         print("%8.3f с %7d  %s -> %s" % (t, n, a, b))

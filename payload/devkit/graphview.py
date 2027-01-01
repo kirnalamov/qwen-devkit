@@ -3,6 +3,8 @@ import json
 from collections import Counter
 from pathlib import Path
 
+import arch
+
 
 def collect(graph):
     """Два уровня: файлы (обзор) и символы (подробности). Группа = папка файла."""
@@ -34,7 +36,16 @@ def collect(graph):
     for f in files.values():
         common = f.pop("community").most_common(1)
         f["topic"] = common[0][0] if common else ""
-    return {"files": {"nodes": list(files.values()), "links": [[a, b, w, ""] for (a, b), w in file_links.items()]},
+    listed = list(files.values())
+    ties = [[a, b, w, ""] for (a, b), w in file_links.items()]
+    found = arch.clusters(len(listed), [(a, b, w) for a, b, w, _ in ties])
+    modules = []
+    for f, g in zip(listed, found):
+        members = [x["full"] for x, other in zip(listed, found) if other == g]
+        modules.append(dict(f, group="модуль %d: %s" % (g + 1, Counter(
+            m.rsplit("/", 1)[0] if "/" in m else "(корень)" for m in members).most_common(1)[0][0])))
+    return {"modules": {"nodes": modules, "links": ties},
+            "files": {"nodes": listed, "links": ties},
             "symbols": {"nodes": symbols, "links": links}}
 
 
@@ -65,7 +76,7 @@ button{cursor:pointer}button.on{background:#3b56c4;border-color:#6d87ee}
 <canvas id="c"></canvas>
 <div class="box" id="top"><h1 id="title"></h1><div id="sub"></div>
 <input id="q" placeholder="Поиск по имени или пути, Enter">
-<button id="bf" class="on">Файлы</button> <button id="bs">Функции и классы</button> <button id="bz">Всё сразу</button></div>
+<button id="bf" class="on">Папки</button> <button id="bm">По связности</button> <button id="bs">Функции и классы</button> <button id="bz">Всё сразу</button></div>
 <div class="box" id="info"></div>
 <script>
 const DATA = /*DATA*/null;
@@ -197,9 +208,11 @@ document.getElementById('q').onkeydown = e => {
   const q = e.target.value.toLowerCase(), hit = q && nodes.find(n => (n.name + ' ' + n.full).toLowerCase().includes(q));
   if (hit) { show(hit); center(hit); }
 };
-const bf = document.getElementById('bf'), bs = document.getElementById('bs');
-bf.onclick = () => { bf.className = 'on'; bs.className = ''; load('files'); };
-bs.onclick = () => { bs.className = 'on'; bf.className = ''; load('symbols'); };
+for (const [id, level] of [['bf', 'files'], ['bm', 'modules'], ['bs', 'symbols']])
+  document.getElementById(id).onclick = () => {
+    for (const other of ['bf', 'bm', 'bs']) document.getElementById(other).className = other === id ? 'on' : '';
+    load(level);
+  };
 document.getElementById('bz').onclick = () => { show(null); fit(); };
 function size() {
   const dpr = devicePixelRatio || 1; W = innerWidth; H = innerHeight;

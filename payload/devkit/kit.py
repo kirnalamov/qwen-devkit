@@ -101,7 +101,7 @@ def call(name, args=None):
 
 def config():
     base = {"python": "", "venv": "", "packages": [], "templates": "", "packages_on_path": False,
-            "llm_url": "", "llm_model": "", "tests": "auto"}
+            "llm_url": "", "llm_model": "", "tests": "auto", "toolsets": [], "graphify": ""}
     if CONFIG.exists():
         base.update(json.loads(CONFIG.read_text(encoding="utf-8")))
     return base
@@ -157,6 +157,9 @@ def clip(text, limit=6000):
 def run(cmd, timeout=60, cwd=None, env=None):
     """Запуск без оболочки. Возвращает (код, вывод); код None означает таймаут."""
     full = dict(os.environ, PYTHONIOENCODING="utf-8")
+    for key in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
+                "AZURE_OPENAI_API_KEY"):
+        full.pop(key, None)     # чтобы graphify сам не выбрал облачную модель
     full.update(env or {})
     extra = {} if WIN else {"start_new_session": True}
     try:
@@ -556,6 +559,9 @@ def symbol(name: str):
 
 
 def graphify_cmd():
+    own = config()["graphify"]
+    if own and Path(own).is_file():
+        return [own]
     folder = Path(venv_python()).parent
     for exe in (folder / "graphify.exe", folder / "graphify"):
         if exe.exists():
@@ -593,6 +599,31 @@ def graph_commit():
         if value:
             return str(value)
     return ""
+
+
+VERSION = "2.5"
+
+
+def graph_outdated():
+    """Почему граф пора перестроить; пустая строка, если он свежий."""
+    graph_file = graph_dir() / "graph.json"
+    if not graph_file.exists():
+        return "графа ещё нет"
+    try:
+        made = json.loads((GRAPH / "devkit_meta.json").read_text(encoding="utf-8")).get("devkit")
+    except (OSError, ValueError):
+        made = None
+    if made != VERSION:
+        return "построен прежней версией devkit"
+    if graph_commit() != git("rev-parse", "HEAD"):
+        return "появились новые коммиты"
+    built = graph_file.stat().st_mtime
+    return "изменились файлы" if any(p.stat().st_mtime > built + 1 for p in py_files()) else ""
+
+
+def graph_fresh():
+    if graph_outdated():
+        graph_update()
 
 
 def graph_origin():
@@ -679,6 +710,22 @@ def builtin_graph():
     return "Построен встроенный граф (graphify не установлен): узлов %d, связей %d" % (len(nodes), len(unique))
 
 
+def native_page():
+    """Родная страница graphify, переведённая на локальную копию библиотеки; None, если её нет."""
+    page, lib = GRAPH / "graph.html", HERE / "vis-network.min.js"
+    if not page.exists():
+        return None
+    text = page.read_text(encoding="utf-8")
+    text = re.sub(r'<script\s+src="https?://[^"]*vis-network[^"]*"[^>]*>\s*</script>',
+                  '<script src="vis-network.min.js"></script>', text)
+    if not lib.exists() or re.search(r'<(script|link)\b[^>]*(src|href)="(https?:)?//', text):
+        page.unlink()       # что-то всё ещё грузилось бы из интернета
+        return None
+    shutil.copy2(str(lib), str(GRAPH / lib.name))
+    write(page, text)
+    return page
+
+
 def graph_view():
     source = graph_dir() / "graph.json"
     if not source.exists():
@@ -688,7 +735,10 @@ def graph_view():
     commit = graph_commit()
     files, symbols = graphview.build(source, target, PROJECT.name,
                                      "коммит %s · файлов %d · символов %d" % (commit[:8] or "?", files_in(source), nodes_in(source)))
-    return "Красивый граф (открыть в браузере, интернет не нужен): %s\nФайлов %d, символов %d" % (target, files, symbols)
+    native = native_page()
+    first = "Живой граф graphify (интернет не нужен): %s\n" % native if native else \
+        "Страницы graphify нет (%s).\n" % ("проект слишком большой для неё" if graphify_cmd() else "graphify не найден: setup key=graphify")
+    return "%sОбзор по папкам и связности: %s\nФайлов %d, символов %d" % (first, target, files, symbols)
 
 
 def nodes_in(source):
@@ -706,7 +756,7 @@ def graph_update(force=False):
         head = git("rev-parse", "HEAD")
         if not cmd:
             out = builtin_graph()
-            write(GRAPH / "devkit_meta.json", json.dumps({"built_at_commit": head}) + "\n")
+            write(GRAPH / "devkit_meta.json", json.dumps({"built_at_commit": head, "devkit": VERSION}) + "\n")
             return out + "\n" + graph_view()
         code, out = run(cmd + ["update", "."] + (["--force"] if force else []), 280, env={"GRAPHIFY_OUT": str(GRAPH)})
         if code != 0:
@@ -715,25 +765,49 @@ def graph_update(force=False):
         if "Refusing to overwrite" in out:
             raise KitError("новый граф меньше прежнего (удаляли код?), старый сохранён. Если так и должно быть: "
                            "graph action=update text=force\n" + clip(out, 800))
-        write(GRAPH / "devkit_meta.json", json.dumps({"built_at_commit": head, "built": datetime.datetime.now()
+        # без изменений graphify не переписывает пропавшую страницу: тогда пересобрать принудительно
+        if not (GRAPH / "graph.html").exists() and nodes_in(GRAPH / "graph.json") <= 5000:
+            run(cmd + ["update", ".", "--force"], 280, env={"GRAPHIFY_OUT": str(GRAPH)})
+        write(GRAPH / "devkit_meta.json", json.dumps({"built_at_commit": head, "devkit": VERSION, "built": datetime.datetime.now()
                                                       .isoformat(timespec="seconds")}) + "\n")
         return clip(out, 2000) + "\n" + graph_view()
 
 
 def graph_refresh():
     """При запуске: если после сборки появились коммиты, обновить граф (локально, без LLM)."""
-    built = graph_commit()
-    if built and (GRAPH / "graph.json").exists() and built != git("rev-parse", "HEAD"):
+    if (GRAPH / "graph.json").exists() and graph_outdated():
         graph_update()
         return True
     return False
+
+
+def private_url(url):
+    """True, только если адрес ведёт на этот компьютер или во внутреннюю сеть."""
+    import ipaddress
+    import socket
+    import urllib.parse
+    host = urllib.parse.urlparse(url).hostname
+    try:
+        found = {ipaddress.ip_address(i[4][0].split("%")[0]) for i in socket.getaddrinfo(host, None)}
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return False
+    return bool(found) and all(a.is_private or a.is_loopback for a in found)
+
+
+def check_private(url):
+    if not private_url(url):
+        raise KitError("адрес %s ведёт в открытый интернет (или не находится): туда ничего не отправляю. "
+                       "Нужен эндпоинт на этом компьютере или во внутренней сети." % url)
 
 
 def graph_label():
     cfg, cmd = config(), graphify_cmd()
     if not cfg.get("llm_url") or not cfg.get("llm_model"):
         raise KitError("не задан эндпоинт чата. Спроси адрес и модель и вызови setup key=llm_url, затем setup key=llm_model")
-    env = {"GRAPHIFY_OUT": str(GRAPH), "OPENAI_BASE_URL": cfg["llm_url"], "OPENAI_MODEL": cfg["llm_model"],
+    check_private(cfg["llm_url"])
+    import urllib.parse
+    host = urllib.parse.urlparse(cfg["llm_url"]).hostname
+    env = {"NO_PROXY": host, "no_proxy": host, "GRAPHIFY_OUT": str(GRAPH), "OPENAI_BASE_URL": cfg["llm_url"], "OPENAI_MODEL": cfg["llm_model"],
            "GRAPHIFY_OPENAI_MODEL": cfg["llm_model"], "OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY") or "local"}
     with _GRAPH_LOCK:
         code, out = run(cmd + ["label", ".", "--backend=openai", "--max-concurrency=1", "--batch-size=40"], 560, env=env)
@@ -750,6 +824,7 @@ def graph(action: str = "status", text: str = "", target: str = ""):
     if action == "status":
         return graph_state()
     if action == "view":
+        graph_fresh()
         return graph_view()
     if action == "update":
         return graph_update(force=text == "force")
@@ -760,8 +835,7 @@ def graph(action: str = "status", text: str = "", target: str = ""):
     if action == "label":
         return graph_label()
     elif action in ("query", "explain", "path"):
-        if not (graph_dir() / "graph.json").exists():
-            raise KitError("графа ещё нет. Спроси пользователя и вызови action=update.")
+        graph_fresh()
         if not text or text.startswith("-") or target.startswith("-") or (action == "path" and not target):
             raise KitError("нужен text" + (" и target" if action == "path" else ""))
         code, out = run(cmd + [action, text] + ([target] if action == "path" else []), 60,
@@ -771,6 +845,183 @@ def graph(action: str = "status", text: str = "", target: str = ""):
     if code != 0:
         raise KitError("graphify завершился с кодом %s:\n%s" % (code, clip(out, 2000)))
     return clip(out, 8000)
+
+
+# ---------------------------------------------------------------- архитектура, стиль, схемы
+
+DIAGRAMS = HERE.parent / "tmp" / "diagrams"
+
+
+@tool("Где нарушено high cohesion / low coupling: папки с низкой связностью и высоким зацеплением, циклы, классы, "
+      "распадающиеся на части. Вызывать перед добавлением нового класса или модуля.", folder="ограничить папкой")
+def arch_metrics(folder: str = ""):
+    import arch
+    graph_fresh()
+    data = json.loads((graph_dir() / "graph.json").read_text(encoding="utf-8"))
+    where = {n["id"]: (n.get("source_file") or "").replace("\\", "/") for n in data["nodes"]}
+    links = [(where.get(e["source"]), where.get(e["target"])) for e in data.get("links", data.get("edges", []))
+             if e.get("relation") != "contains"]
+    files = sorted({f for f in where.values() if f})
+    rows = arch.metrics(files, [(a, b) for a, b in links if a and b and a != b])
+    rows = [r for r in rows if r["folder"].startswith(folder.strip("/"))] if folder else rows
+    rows.sort(key=lambda r: (not arch.bad(r), r["cohesion"], -r["out"]))
+    out = ["Цель: внутри модуля связи плотные (cohesion ближе к 1), наружу мало (in/out меньше).",
+           "папка | файлов | cohesion | зависит от | зависят | циклы"]
+    out += ["%s%s | %d | %.2f | %d | %d | %s" % ("!! " if arch.bad(r) else "", r["folder"], r["files"], r["cohesion"],
+                                                 r["out"], r["in"], ", ".join(r["cycles"]) or "-") for r in rows[:25]]
+    split = []
+    for path in py_files():
+        _, tree = parsed(path)
+        for node in (tree.body if tree else ()):
+            if isinstance(node, ast.ClassDef) and rel(path).startswith(folder):
+                parts = [p for p in arch.lcom(node) if len(p) > 1]
+                if len(parts) > 1:
+                    split.append("%s:%d %s: %s" % (rel(path), node.lineno, node.name,
+                                                   " / ".join(", ".join(p[:4]) for p in parts[:4])))
+    out += ["", "Классы из не связанных частей (кандидаты на разделение):"] + (split[:20] or ["нет"])
+    return "\n".join(out)
+
+
+@tool("Оформление приложения: цвета, шрифты, отступы, свои виджеты. Вызвать ДО макетов и нового интерфейса.")
+def app_style():
+    import style_scan
+    files = [(rel(p), read(p)) for p in py_files()]
+    files += [(rel(Path(b) / f), read(Path(b) / f)) for b, _, names in _walk() for f in names if f.endswith((".qss", ".ui"))][:300]
+    return clip(style_scan.scan(files), 7000)
+
+
+def code_items():
+    """Классы (и вложенные) и функции верхнего уровня: имя -> [(файл, узел)]."""
+    found = {}
+    for path in py_files():
+        _, tree = parsed(path)
+        if tree:
+            nested = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n not in tree.body]
+            for node in list(tree.body) + nested:
+                if isinstance(node, FUNCS + (ast.ClassDef,)):
+                    found.setdefault(node.name, []).append((rel(path), node))
+    return found
+
+
+def type_name(node):
+    """Имя класса из аннотации или вызова: B, mod.B, "B", Optional[B]."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    if isinstance(node, ast.Subscript):
+        node = getattr(node.slice, "value", node.slice)     # .value: Python 3.8
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.split(".")[-1]
+    return dotted(node).split(".")[-1] if node is not None else ""
+
+
+def attr_types(node):
+    """self.x -> имя класса: по self.x = B(), аннотации и аннотированному параметру."""
+    types = {}
+    for fn in [f for f in node.body if isinstance(f, FUNCS)]:
+        args = {a.arg: type_name(a.annotation) for a in fn.args.args + fn.args.kwonlyargs if a.annotation}
+        for n in ast.walk(fn):
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, ast.AnnAssign) else []
+            for target in targets:
+                name = dotted(target)
+                if name.startswith("self.") and name.count(".") == 1:
+                    value = n.value
+                    kind = type_name(n.annotation) if isinstance(n, ast.AnnAssign) else \
+                        args.get(value.id, "") if isinstance(value, ast.Name) else \
+                        type_name(value) if isinstance(value, ast.Call) else ""
+                    if kind:
+                        types[name[5:]] = kind
+    return types
+
+
+def signal_links(node, types):
+    """self.x.sig.connect(self.y): сигнал класса x приходит в этот класс."""
+    out = []
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "connect":
+            parts = dotted(n.func.value).split(".")
+            if len(parts) == 3 and parts[0] == "self" and parts[1] in types:
+                out.append((types[parts[1]], parts[2]))
+    return out
+
+
+def refs(node):
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | \
+           {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)}
+
+
+@tool("Схема задачи для человека: только важные классы и функции, их связи и пояснения. Вызвать после того, как "
+      "пользователь описал задачу: сначала найди отправные имена (graph action=query, symbol), потом вызови.",
+      name="имя схемы латиницей", task="задача словами пользователя",
+      items="через запятую классы и функции, с которых начинается задача; Класс.метод тоже можно",
+      change="что из них будет меняться, через запятую",
+      why="пояснения простыми словами, строками вида Имя: зачем участвует и что в нём изменится",
+      neighbors="false: не добавлять ближайших соседей")
+def uml_task(name: str, task: str, items: str, change: str = "", why: str = "", neighbors: bool = True):
+    import arch
+    if not re.match(r"^[a-z][a-z0-9_-]{0,40}$", name):
+        raise KitError("name: латиница, цифры, - и _")
+    short = lambda text: list(dict.fromkeys(c.strip().split(".")[0].strip("() ") for c in text.split(",") if c.strip()))
+    wanted, changed = short(items), short(change)
+    index = code_items()
+    wanted += [c for c in changed if c not in wanted]
+    missing = [c for c in wanted if c not in index]
+    if missing:
+        raise KitError("не нашёл среди классов и функций Python: %s. Проверь через symbol (C++ опиши текстом)." % ", ".join(missing))
+    if not 1 <= len(wanted) <= 40:
+        raise KitError("от 1 до 40 имён: только важные для задачи, большую задачу раздели на несколько схем")
+    seeds, total = list(wanted), 0
+    if neighbors:
+        unique = {n for n, found in index.items() if len(found) == 1 and n != "main"}
+        near = [r for s in seeds for r in sorted(refs(index[s][0][1]) & unique)]      # что используют отправные
+        near += [n for n in sorted(unique) if refs(index[n][0][1]) & set(seeds)]      # кто использует их
+        near = [n for n in dict.fromkeys(near) if n not in wanted]
+        total = len(near)
+        wanted += near[:max(0, 25 - len(wanted))]
+    notes_ = dict((k.strip(), v.strip()) for k, v in (l.split(":", 1) for l in why.splitlines() if ":" in l))
+    boxes, rows = [], []
+    for item in wanted:
+        path, node = index[item][0]
+        if isinstance(node, ast.ClassDef):
+            methods = [m.name + "()" for m in node.body if isinstance(m, FUNCS)]
+            attrs = sorted({n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
+                            and isinstance(n.value, ast.Name) and n.value.id == "self"})
+            kind = "класс"
+        else:
+            methods, attrs, kind = ["(%s)" % ", ".join(a.arg for a in node.args.args)], [], "функция"
+        boxes.append({"name": item, "file": path, "attrs": attrs, "methods": methods, "focus": item in changed})
+        role = "меняется" if item in changed else "из задачи" if item in seeds else "сосед"
+        rows.append((item, kind, "%s:%d" % (path, node.lineno), role, notes_.get(item) or first_doc(node) or "-"))
+    edges = []
+    for a in wanted:
+        node = index[a][0][1]
+        used = refs(node)
+        bases = {dotted(b).split(".")[-1] for b in getattr(node, "bases", [])}
+        types = attr_types(node) if isinstance(node, ast.ClassDef) else {}
+        owned = set(types.values())
+        for b in wanted:
+            if a != b and (b in used or b in bases or b in owned):
+                edges.append((a, b, "наследует" if b in bases else "содержит" if b in owned else "использует"))
+        for emitter, signal_ in signal_links(node, types):
+            if emitter in wanted and emitter != a:
+                edges.append((emitter, a, "сигнал " + signal_))
+    path = DIAGRAMS / (name + ".html")
+    write(path, arch.uml(task.strip() or name, boxes, edges, rows))
+    skipped = max(0, total - (len(wanted) - len(seeds)))
+    return ("Схема задачи: %s\nДай пользователю этот путь и коротко объясни словами, дождись «понятно» или правок.\n%s%s"
+            "Удалять только по просьбе: cleanup confirm=true." % (
+                path, "" if why else "Пояснений нет: вызови ещё раз с why, чтобы человек понял схему.\n",
+                "Не поместилось соседей: %d.\n" % skipped if skipped else ""))
+
+
+@tool("Удаляет ТОЛЬКО временное: схемы задач и черновики. База знаний, шаблоны, правила, граф и история не трогаются. "
+      "Вызывать лишь когда пользователь проверил работу и сам попросил.", confirm="true после просьбы пользователя")
+def cleanup(confirm: bool = False):
+    found = [p for p in SCRATCH.rglob("*") if p.is_file()] if SCRATCH.is_dir() else []
+    if not confirm:
+        return "Будет удалено временных файлов: %d (из %s). Нужна просьба пользователя, затем confirm=true." % (len(found), SCRATCH)
+    shutil.rmtree(str(SCRATCH), ignore_errors=True)
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    return "Удалено временных файлов: %d. Знания, шаблоны и правила на месте." % len(found)
 
 
 # ---------------------------------------------------------------- проверки
@@ -1241,9 +1492,11 @@ def h5_tree(path: str, start: str = "/"):
 
 @tool("Трассировщик: запускает скрипт проекта и показывает, кто кого вызывал, сколько раз и сколько времени, включая "
       "вызовы в C++-модули (внутрь C++ не заглядывает). Выполняет код проекта.",
-      script="путь к .py от корня проекта", args="аргументы через пробел", timeout="секунд, по умолчанию 120")
-def trace_calls(script: str, args: str = "", timeout: int = 120):
-    return probe("probe_trace.py", [str(PROJECT), str(inside(script))] + args.split(), max(5, min(timeout, 580)))
+      script="путь к .py от корня проекта", args="аргументы через пробел", timeout="секунд, по умолчанию 120",
+      focus="имя функции или класса: показать дерево вызовов только вокруг него")
+def trace_calls(script: str, args: str = "", timeout: int = 120, focus: str = ""):
+    env = dict(test_env(), DEVKIT_FOCUS=focus)
+    return probe("probe_trace.py", [str(PROJECT), str(inside(script))] + args.split(), max(5, min(timeout, 580)), env=env)
 
 
 # ---------------------------------------------------------------- C++
@@ -1294,7 +1547,7 @@ DESIGN = HERE.parent / "design"
 
 
 def design_path(name, ext):
-    if not re.match(r"^[a-z][a-z0-9_-]{1,40}$", name):
+    if not re.match(r"^[a-z][a-z0-9_-]{0,40}$", name):
         raise KitError("name: латиница, цифры, - и _")
     return DESIGN / (name + ext)
 
@@ -1318,8 +1571,9 @@ def design_variants(name: str, spec: str):
 
 
 @tool("Заготовка Qt-кода и QSS по выбранному макету. Кладёт в кеш, в проект переносить отдельно.",
-      name="имя макета", variant="name выбранного варианта")
-def design_export(name: str, variant: str):
+      name="имя макета", variant="name выбранного варианта",
+      app="true: без своих стилей, окно берёт стиль приложения (для уже оформленного приложения)")
+def design_export(name: str, variant: str, app: bool = False):
     import designlib
     source = design_path(name, ".json")
     if not source.exists():
@@ -1331,7 +1585,10 @@ def design_export(name: str, variant: str):
     used = " ".join(read(p) for p in py_files()[:400])
     binding = next((b for b in ("PyQt6", "PySide6") if b in used), "PySide6")
     target = DESIGN / (name.replace("-", "_") + "_ui_mockup.py")
-    write(target, designlib.to_qt(data, chosen[0], binding))
+    code_ = designlib.to_qt(data, chosen[0], binding)
+    if app:
+        code_ = code_.replace("        self.setStyleSheet(STYLE)\n", "")
+    write(target, code_)
     hint = ""
     if re.search(r"\bPyQt5\b|\bPySide2\b", used):
         hint = "\nПроект на Qt 5: поменяй импорт и перечисления вручную."
@@ -1536,12 +1793,33 @@ def note_files():
     return {p.stem: p for p in sorted(folder.glob("*.md"))} if folder.is_dir() else {}
 
 
+WHERE = """- что делаем сейчас: brief, раздел «Текущая задача»
+- как устроен проект, сборка, библиотеки, правила: notes topic=...
+- готовые шаблоны кода: patterns
+- где функция или класс: symbol, outline; чужая библиотека: lib_api
+- связи и качество модулей: graph, arch_metrics; схема под задачу: uml_task
+- что происходит при запуске: trace_calls
+- как выглядит приложение: app_style, app_probe"""
+
+
+RULES = """## ЖЁСТКИЕ ПРАВИЛА
+1. Начало задачи: прочитай эту сводку, нужные notes и patterns. Затем найди по graph и symbol, что затрагивает задача, покажи схему uml_task с пояснениями и дождись согласия. Перед первой правкой вызови checkpoint.
+2. Граф вручную не пересказывай по памяти: graph и arch_metrics сами перестраивают его, если что-то изменилось.
+3. Новый код: high cohesion, low coupling. Кладётся рядом с логически близким, без новых циклов между папками.
+4. Интерфейс: сначала app_style; новый блок рядом с родственными и в стиле приложения.
+5. Знания, шаблоны, правила и историю не удалять. Временное удаляет только cleanup и только по просьбе пользователя.
+6. Часть инструментов скрыта в наборах: toolset group=design|check|cpp|analyze. Включи набор, когда он нужен, потом выключи.
+7. Откат (rollback) только по просьбе пользователя.
+8. Наружу ничего не отправлять и не скачивать: никаких веб-запросов, установок, внешних сервисов.
+9. Если пользователь дал архив или папку с новым devkit: прочитай в нём UPDATE.md и выполни его по шагам."""
+
+
 def make_index():
     """Главный файл: оглавление, собирается из первых строк файлов тем."""
     rows = ["- [%s](notes/%s.md): %s" % (name, name, (read(path).splitlines() or [""])[0].lstrip("# "))
             for name, path in note_files().items()]
     if rows:
-        write(MEMORY / "INDEX.md", "# Оглавление заметок\n\n" + "\n".join(rows) + "\n")
+        write(MEMORY / "INDEX.md", "# Где что искать\n\n" + WHERE + "\n\n## Темы\n\n" + "\n".join(rows) + "\n")
     return "\n".join(rows)
 
 
@@ -1561,7 +1839,7 @@ def notes(topic: str = ""):
       topic="латиницей, например build или libraries", summary="одна строка для оглавления: что внутри и когда читать",
       text="markdown с заголовками по смыслу", replace="true: переписать тему целиком (копия прежней остаётся)")
 def note_save(topic: str, summary: str, text: str, replace: bool = False):
-    if not re.match(r"^[a-z][a-z0-9_-]{1,40}$", topic):
+    if not re.match(r"^[a-z][a-z0-9_-]{0,40}$", topic):
         raise KitError("topic: латиница, цифры, - и _")
     summary, text = " ".join(summary.split()), text.strip()
     if not summary or not text:
@@ -1653,6 +1931,8 @@ def _make_brief():
     private = re.findall(r"^\s*([\w.-]+)\s*=\s*\{[^}\n]*\b(?:path|git|source|url)\s*=", toml, re.M)
     tests = [rel(p) for p in files if p.name.startswith("test_") or p.name.endswith("_test.py")]
     out = ["# Сводка проекта (создана devkit %s)" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "",
+           RULES, "", "## Где что искать", WHERE, "",
+           "- devkit версии %s" % VERSION,
            "- Корень: %s" % PROJECT,
            "- Папка для временных файлов: %s" % SCRATCH,
            "- Python для запуска: %s" % venv_python(cfg),
@@ -1729,7 +2009,7 @@ def brief():
 
 
 @tool("Меняет настройку путей. Вызывать только по словам пользователя.",
-      key="python, venv, packages (несколько через ;), templates, packages_on_path, llm_url, llm_model или tests (auto/manual)", value="путь или true/false")
+      key="python, venv, packages (несколько через ;), templates, packages_on_path, llm_url, llm_model, tests (auto/manual) или graphify (путь к graphify.exe)", value="путь или true/false")
 def setup(key: str, value: str):
     cfg, value = config(), value.strip().strip('"')
     if key == "packages_on_path":
@@ -1748,6 +2028,10 @@ def setup(key: str, value: str):
         if key == "templates" and path.is_file():
             raise KitError("templates должно быть папкой")
         cfg[key] = value
+    elif key == "graphify":
+        if not Path(value).is_file():
+            raise KitError("нет файла %s" % value)
+        cfg[key] = value
     elif key == "tests":
         if value not in ("auto", "manual"):
             raise KitError("tests: auto или manual")
@@ -1755,12 +2039,118 @@ def setup(key: str, value: str):
     elif key in ("llm_url", "llm_model"):
         if key == "llm_url" and not re.match(r"^https?://\S+$", value):
             raise KitError("llm_url должен начинаться с http:// или https://, обычно заканчивается на /v1")
+        if key == "llm_url":
+            check_private(value)
         cfg[key] = value
     else:
-        raise KitError("key: python, venv, packages, templates, packages_on_path, llm_url, llm_model, tests")
+        raise KitError("key: python, venv, packages, templates, packages_on_path, llm_url, llm_model, tests, graphify")
     write(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
     make_brief()
     return "%s = %s" % (key, cfg[key])
+
+
+# ---------------------------------------------------------------- откат
+
+def git_bytes(args, env=None):
+    p = subprocess.run(["git", "-c", "core.quotepath=off"] + args, cwd=str(PROJECT), env=dict(os.environ, **(env or {})),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if p.returncode:
+        raise KitError("git %s: %s" % (args[0], p.stderr.decode("utf-8", "replace").strip()[:800]))
+    return p.stdout.decode("utf-8", "replace")
+
+
+def snapshot(label):
+    """Снимок файлов проекта в refs/devkit: ветки, индекс и рабочие файлы не меняются."""
+    if not git("rev-parse", "--git-dir"):
+        raise KitError("откат работает только в git-репозитории")
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    index = SCRATCH / ("index-%d" % os.getpid())
+    env = {"GIT_INDEX_FILE": str(index), "GIT_AUTHOR_NAME": "devkit", "GIT_AUTHOR_EMAIL": "devkit@local",
+           "GIT_COMMITTER_NAME": "devkit", "GIT_COMMITTER_EMAIL": "devkit@local"}
+    try:
+        head = git("rev-parse", "-q", "--verify", "HEAD")
+        if head:
+            git_bytes(["read-tree", "HEAD"], env)
+        git_bytes(["add", "-A", "--", "."], env)
+        tree = git_bytes(["write-tree"], env).strip()
+        commit = git_bytes(["commit-tree", tree, "-m", label] + (["-p", head] if head else []), env).strip()
+    finally:
+        if index.exists():
+            index.unlink()
+    name = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    git_bytes(["update-ref", "refs/devkit/" + name, commit])
+    return name
+
+
+def snapshots():
+    raw = git("for-each-ref", "--sort=-refname", "--format=%(refname:lstrip=2)%09%(subject)", "refs/devkit")
+    return [line.split("\t", 1) for line in raw.splitlines() if line]
+
+
+@tool("Точка отката: запоминает текущее состояние файлов, включая незакоммиченное. Вызывать ПЕРЕД первой правкой задачи.",
+      label="что собираемся делать")
+def checkpoint(label: str):
+    return "Точка отката %s: %s" % (snapshot(" ".join(label.split())[:200] or "без названия"), label)
+
+
+@tool("Откат файлов к точке. Только по просьбе пользователя. Без confirm показывает, что изменится. Перед откатом "
+      "сам сохраняет текущее состояние.", point="имя точки; пусто = список точек", confirm="true после согласия пользователя")
+def rollback(point: str = "", confirm: bool = False):
+    points = snapshots()
+    if not point:
+        return "\n".join("%s  %s" % tuple(p) for p in points[:20]) or "точек отката нет"
+    if point not in [p[0] for p in points]:
+        raise KitError("нет точки %r, вызови rollback без аргументов" % point)
+    safety = snapshot("перед откатом к " + point)
+    raw = git_bytes(["diff", "--name-status", "--no-renames", "--relative", "-z",
+                     "refs/devkit/" + point, "refs/devkit/" + safety, "--", "."]).split("\0")
+    changes = [(raw[i], raw[i + 1]) for i in range(0, len(raw) - 1, 2)]
+    created = [n for s, n in changes if s == "A"]
+    restore = [n for s, n in changes if s != "A"]
+    if not changes:
+        return "Файлы уже совпадают с точкой " + point
+    listing = "\n".join(["вернуть: " + n for n in restore[:40]] + ["удалить (созданы позже): " + n for n in created[:40]])
+    if not confirm:
+        return "Изменится файлов: %d\n%s\nНужно согласие пользователя, затем confirm=true." % (len(changes), listing)
+    for i in range(0, len(restore), 50):
+        git_bytes(["--literal-pathspecs", "restore", "--source=refs/devkit/" + point, "--worktree", "--"] + restore[i:i + 50])
+    for n in created:
+        path = PROJECT / n
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+    return "Откат сделан, файлов: %d\n%s\nВернуть как было: rollback point=%s" % (len(changes), listing, safety)
+
+
+# ---------------------------------------------------------------- наборы инструментов
+
+TOOLSETS = {"design": ("макеты и стиль интерфейса", ("app_style", "design_variants", "design_export")),
+            "check": ("проверка приложения и трассировка", ("app_probe", "h5_tree", "trace_calls")),
+            "cpp": ("сборка C++", ("build_info", "cpp_build")),
+            "analyze": ("связность и поломки тестов", ("arch_metrics", "test_strength"))}
+
+
+def visible_tools():
+    """Что показывать модели: основное плюс включённые наборы. Свои инструменты видны всегда."""
+    on = set(config()["toolsets"])
+    hidden = {name for group, (_, names) in TOOLSETS.items() if group not in on for name in names}
+    return [n for n in TOOLS if n not in hidden]
+
+
+@tool("Включает и выключает наборы инструментов: design, check, cpp, analyze. Включи нужный ДО работы с ним.",
+      group="имя набора; пусто = список", on="false, чтобы выключить")
+def toolset(group: str = "", on: bool = True):
+    cfg = config()
+    if not group:
+        return "\n".join("%s (%s): %s%s" % (g, d, ", ".join(n), " [включён]" if g in cfg["toolsets"] else "")
+                         for g, (d, n) in TOOLSETS.items())
+    if group not in TOOLSETS:
+        raise KitError("наборы: " + ", ".join(TOOLSETS))
+    active = [g for g in cfg["toolsets"] if g != group and g in TOOLSETS] + ([group] if on else [])
+    cfg["toolsets"] = active
+    write(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    names = ", ".join(TOOLSETS[group][1])
+    return "%s %s: %s. Если их нет в списке, вызови из консоли через kit.py или перезапусти OpenCode." % (
+        group, "включён" if on else "выключен", names)
 
 
 # ---------------------------------------------------------------- свои инструменты

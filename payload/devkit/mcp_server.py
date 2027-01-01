@@ -21,7 +21,7 @@ def send(message):
     OUT.flush()
 
 
-READONLY = {"git_style", "lib_api", "outline", "symbol", "check", "patterns", "rules", "build_info", "doctor", "h5_tree", "notes"}
+READONLY = {"git_style", "lib_api", "outline", "symbol", "check", "patterns", "rules", "build_info", "doctor", "h5_tree", "notes", "app_style", "arch_metrics"}
 
 # в OpenCode это команды /devkit:имя
 PROMPTS = {
@@ -35,15 +35,18 @@ PROMPTS = {
               "через note_save: architecture, build, testing, libraries, operations, conventions и другие, если нужны. "
               "Пиши только проверенное по коду, с путями; чего не знаешь, спроси. Разрозненные заметки NOTES.md разнеси "
               "по темам. Пустые темы не создавай."),
-    "design": ("Дизайн или редизайн окна", "Загрузи навык ui-design и действуй по нему: спроси, какое окно и для какой задачи "
+    "design": ("Дизайн или редизайн окна", "Вызови toolset group=design и toolset group=check. Загрузи навык ui-design и действуй по нему: спроси, какое окно и для какой задачи "
                "человека, сделай 3 разных варианта через design_variants и жди моего выбора. Код не меняй, пока я не выбрал."),
+    "task": ("Разобрать задачу и показать её схему", "Спроси задачу, если я её ещё не описал. Найди по graph и symbol "
+             "затронутые классы и функции, вызови uml_task с why простыми словами для каждого и объясни схему в 3-5 "
+             "предложениях. Код не меняй, пока я не соглашусь."),
     "graph": ("Обновить и показать граф", "Вызови graph action=update и дай мне путь к viewer.html."),
 }
 
 
 def tool_list():
     return [{"name": n, "description": t["description"], "inputSchema": t["schema"],
-             "annotations": {"readOnlyHint": n in READONLY, "openWorldHint": False}} for n, t in kit.TOOLS.items()]
+             "annotations": {"readOnlyHint": n in READONLY, "openWorldHint": False}} for n, t in ((n, kit.TOOLS[n]) for n in kit.visible_tools())]
 
 
 def handle(method, params):
@@ -62,14 +65,14 @@ def handle(method, params):
         description, text = PROMPTS[params["name"]]
         return {"description": description, "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
     if method == "tools/call":
-        before = set(kit.TOOLS)
+        before = set(kit.visible_tools())
         try:
             text, failed = kit.call(params.get("name"), params.get("arguments")), False
         except kit.KitError as e:
             text, failed = "ОШИБКА: %s" % e, True
         except Exception:
             text, failed = "Внутренняя ошибка инструмента:\n" + traceback.format_exc()[-2000:], True
-        if set(kit.TOOLS) != before:
+        if set(kit.visible_tools()) != before:
             send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
         return {"content": [{"type": "text", "text": text}], "isError": failed}
     return None

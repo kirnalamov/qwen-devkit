@@ -173,6 +173,8 @@ def main():
         shutil.rmtree(str(old_kit))
     names = {"agents/" + f.name for f in agents} | {"commands/" + f.name for f in commands} | {"skills/mcp-tool/SKILL.md", "skills/ui-design/SKILL.md",
                                                               "plugins/devkit-check.js"}
+    panels = sorted((SRC / "skills" / "ui-design" / "panels").iterdir())
+    names |= {"skills/ui-design/panels/" + f.name for f in panels}
     if made_config:
         names.add("opencode.json")
     if not linked:
@@ -219,8 +221,14 @@ def main():
         save(root / "commands" / f.name, f.read_text(encoding="utf-8"))
     save(root / "skills" / "mcp-tool" / "SKILL.md", place((SRC / "skills" / "mcp-tool" / "SKILL.md").read_text(encoding="utf-8")))
     save(root / "skills" / "ui-design" / "SKILL.md", (SRC / "skills" / "ui-design" / "SKILL.md").read_text(encoding="utf-8"))
+    for f in panels:                                          # правила и примеры панелей параметров
+        dest = root / "skills" / "ui-design" / "panels" / f.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(f.read_bytes())
+    for name in ("vis-network.min.js", "LICENSE-MIT"):        # чтобы граф graphify открывался без интернета
+        (kit / name).write_bytes((SRC / "vendor" / name).read_bytes())
     save(root / "plugins" / "devkit-check.js", place((SRC / "plugins" / "devkit-check.js").read_text(encoding="utf-8")))
-    for f in ("kit.py", "mcp_server.py", "graphview.py", "probe_qt.py", "probe_h5.py", "probe_trace.py", "webui.py", "designlib.py"):
+    for f in ("kit.py", "mcp_server.py", "graphview.py", "probe_qt.py", "probe_h5.py", "probe_trace.py", "webui.py", "designlib.py", "arch.py", "style_scan.py"):
         save(kit / f, (SRC / "devkit" / f).read_text(encoding="utf-8"))
     save(kit / "config.json", json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
     if made_config:
@@ -235,10 +243,14 @@ def main():
     data["instructions"] = [i for i in data.get("instructions", []) if i not in (OLD_BRIEF, brief)] + [brief]
     data.setdefault("default_agent", "dev")
     rules = data.setdefault("permissions", [])
-    if isinstance(rules, list):     # агент не ставит программы сам
+    if isinstance(rules, list):     # агент не ставит программы и не ходит в интернет
+        for action in ("webfetch", "websearch"):
+            rule = {"action": action, "resource": "*", "effect": "deny"}
+            if rule not in rules:
+                rules.append(rule)
         for pattern in ("pip install *", "pip3 install *", "* -m pip install *", "* -m pip download *", "uv *", "winget *",
                         "choco *", "scoop *", "conda install *", "conda create *", "poetry add *", "poetry install *",
-                        "poetry env use *", "npm install *", "msiexec *", "Install-Package *", "Install-Module *"):
+                        "poetry env use *", "npm install *", "msiexec *", "curl *", "wget *", "Invoke-WebRequest *", "iwr *", "Install-Package *", "Install-Module *"):
             rule = {"action": "shell", "resource": pattern, "effect": "deny"}
             if rule not in rules:
                 rules.append(rule)
